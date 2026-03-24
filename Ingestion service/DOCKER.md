@@ -10,7 +10,9 @@ This document describes how to build and run the Ingestion Service using Docker.
 
 ## Quick Start
 
-### Option 1: Using Docker Compose (Recommended)
+### Option 1: Using Docker Compose (Recommended for Development)
+
+> **Note:** The `docker-compose.yml` is configured for **development** (hot reload enabled, local code mounted). For production, use Option 2 or deploy via AWS ECR (see [Production Deployment](#production-deployment)).
 
 ```bash
 # Build and run the service
@@ -102,6 +104,8 @@ Expected response:
 }
 ```
 
+> **Note:** The Docker image healthcheck uses Python's `urllib` (no `curl` required). The `docker-compose.yml` healthcheck uses `curl`, which requires `curl` to be installed in the container. If the compose healthcheck fails, install `curl` in the Dockerfile or switch to the Python-based check used in the Dockerfile's `HEALTHCHECK` directive.
+
 ## Port Mapping
 
 The service runs on port 8000 inside the container. You can map it to a different host port:
@@ -123,7 +127,7 @@ ports:
 ### With specific tag
 ```bash
 docker build -t uniglobe-ingestion-service:latest .
-docker build -t myregistry.azurecr.io/ingestion-service:1.0.0 .
+docker build -t <aws_account_id>.dkr.ecr.<region>.amazonaws.com/uniglobe-ingestion-service:1.0.0 .
 ```
 
 ### For different Python versions
@@ -137,20 +141,46 @@ FROM python:3.12-slim    # Newer version
 
 ## Production Deployment
 
-### Using Azure Container Registry
+### Using AWS Elastic Container Registry (ECR)
 
 ```bash
-# Login to registry
-az acr login --name myregistry
+# Authenticate Docker to your ECR registry
+aws ecr get-login-password --region <region> | \
+  docker login --username AWS --password-stdin <aws_account_id>.dkr.ecr.<region>.amazonaws.com
 
-# Build and push
-docker build -t myregistry.azurecr.io/ingestion-service:1.0.0 .
-docker push myregistry.azurecr.io/ingestion-service:1.0.0
+# Create the ECR repository (one-time)
+aws ecr create-repository --repository-name uniglobe-ingestion-service --region <region>
 
-# Run from registry
+# Build and tag for ECR
+docker build -t uniglobe-ingestion-service:1.0.0 .
+docker tag uniglobe-ingestion-service:1.0.0 \
+  <aws_account_id>.dkr.ecr.<region>.amazonaws.com/uniglobe-ingestion-service:1.0.0
+
+# Push to ECR
+docker push <aws_account_id>.dkr.ecr.<region>.amazonaws.com/uniglobe-ingestion-service:1.0.0
+
+# Run from ECR
 docker run -d \
   -p 8000:8000 \
-  myregistry.azurecr.io/ingestion-service:1.0.0
+  <aws_account_id>.dkr.ecr.<region>.amazonaws.com/uniglobe-ingestion-service:1.0.0
+```
+
+Replace `<region>` and `<aws_account_id>` with your actual values (e.g., `ap-southeast-1`, `123456789012`).
+
+### Deploying to AWS ECS (Fargate)
+
+1. Push the image to ECR (above)
+2. Create an ECS Task Definition pointing to the ECR image
+3. Set environment variables (`ZOHO_DESK_API_KEY`, `ZOHO_DESK_ORG_ID`, `WEBHOOK_SECRET`) via ECS Task Definition environment variables or AWS Secrets Manager
+4. Create an ECS Service with the task definition
+5. Attach an Application Load Balancer (ALB) if public-facing
+
+```bash
+# Update an existing ECS service to use the new image
+aws ecs update-service \
+  --cluster <cluster-name> \
+  --service <service-name> \
+  --force-new-deployment
 ```
 
 ### Using Docker Hub
@@ -165,21 +195,6 @@ docker push yourusername/uniglobe-ingestion:1.0.0
 # Run from Docker Hub
 docker run -d -p 8000:8000 yourusername/uniglobe-ingestion:1.0.0
 ```
-
-### Using Kubernetes
-
-```bash
-# Create namespace
-kubectl create namespace uniglobe
-
-# Create deployment
-kubectl apply -f kubernetes-deployment.yaml -n uniglobe
-
-# Check status
-kubectl get pods -n uniglobe
-```
-
-See `kubernetes-deployment.yaml` for Kubernetes manifest.
 
 ## Debugging
 
@@ -304,7 +319,8 @@ deploy:
 
 ## Next Steps
 
-- Set up CI/CD pipeline to automatically build and push images
-- Deploy to Kubernetes or cloud container service
-- Implement image security scanning
-- Set up monitoring and logging (ELK, Datadog, etc.)
+- Set up CI/CD pipeline (e.g. GitHub Actions) to build and push images to AWS ECR
+- Deploy to AWS ECS (Fargate) or EKS
+- Store secrets (`ZOHO_DESK_API_KEY`, `WEBHOOK_SECRET`) in AWS Secrets Manager and inject via ECS Task Definition
+- Implement image security scanning (AWS ECR has built-in scanning, or use Trivy/Snyk)
+- Set up monitoring and logging via AWS CloudWatch
