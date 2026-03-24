@@ -1,75 +1,80 @@
 import logging
-from fastapi import APIRouter, HTTPException, Request, status
-from typing import Dict
-from app.services import process_zoho_webhook
-from app.models import WebhookResponse
+from typing import Any, Dict, List, cast
 
-router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+
+from app.deps import require_zoho_jwt
+from app.models import WebhookResponse
+from app.services import process_zoho_webhook
+
+router = APIRouter(prefix="/webhook", tags=["webhook"])
 
 logger = logging.getLogger(__name__)
 
 
-@router.post("/zoho-desk", response_model=WebhookResponse, status_code=status.HTTP_200_OK)
+@router.post(
+    "/zoho-desk",
+    response_model=WebhookResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_zoho_jwt)],
+)
 async def zoho_desk_webhook(request: Request) -> WebhookResponse:
     """
     Webhook endpoint for Zoho Desk ticket events.
-    
+
     Handles all ticket add and update events from Zoho Desk.
-    
-    Args:
-        request: HTTP request containing Zoho Desk webhook payload
-        
-    Returns:
-        WebhookResponse with success status and message
-        
-    Raises:
-        HTTPException: If payload is invalid or processing fails
+    Authentication is handled by the require_zoho_jwt dependency.
     """
-    try:
-        # Parse request body
-        payload = await request.json()
-        
-        # Log incoming webhook
-        logger.info(f"Received Zoho Desk webhook: {payload.get('module')}/{payload.get('action')}")
-        
-        # Validate required fields
-        if not payload.get("module") or not payload.get("action"):
-            logger.warning("Missing required fields in webhook payload")
+    logger.info(f"[WEBHOOK] Full request headers: {dict(request.headers)}")
+    
+    logger.info(f"[PAYLOAD] Full request body: {await request.json()}")
+
+    # return WebhookResponse(
+    #     success=True,
+    #     message="Webhook received and processed successfully",)
+    
+    body: Any = await request.json()
+    events: List[Dict[str, Any]] = cast(
+        List[Dict[str, Any]], body if isinstance(body, list) else [body]
+    )
+    logger.info(f"[WEBHOOK] Received {len(events)} event(s)")
+
+    results: List[Dict[str, Any]] = []
+    for event in events:
+        event_type: str = event.get("eventType", "")
+
+        if not event_type:
+            logger.warning("[WEBHOOK] Missing eventType in event")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Missing required fields: module and action"
+                detail="Missing required field: eventType",
             )
-        
-        # Process the webhook
-        result = await process_zoho_webhook(payload)
-        
+
+        logger.info(
+            f"[WEBHOOK] Processing event: eventType={event_type}, orgId={event.get('orgId')}"
+        )
+
+        result = await process_zoho_webhook(event)
+
         if not result.get("success"):
-            logger.error(f"Webhook processing failed: {result.get('message')}")
+            logger.error(f"[WEBHOOK] Processing failed: {result.get('message')}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=result.get("message", "Unknown error")
+                detail=result.get("message", "Unknown error"),
             )
-        
-        logger.info(f"Webhook processed successfully: {result.get('message')}")
-        
-        return WebhookResponse(
-            success=True,
-            message=result.get("message", "Webhook processed successfully"),
-            event_id=result.get("ticket_id")
-        )
-        
-    except Exception as e:
-        logger.error(f"Error processing webhook: {str(e)}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error processing webhook: {str(e)}"
-        )
+
+        results.append(result)
+
+    logger.info("[WEBHOOK] All events processed successfully")
+
+    return WebhookResponse(
+        success=True,
+        message=f"Processed {len(results)} event(s) successfully",
+        event_id=results[0].get("ticket_id") if results else None,
+    )
 
 
 @router.get("/health", response_model=Dict[str, str])
-async def webhook_health():
+async def webhook_health() -> Dict[str, str]:
     """Health check endpoint for webhooks"""
-    return {
-        "status": "healthy",
-        "message": "Webhook service is operational"
-    }
+    return {"status": "healthy", "message": "Webhook service is operational"}

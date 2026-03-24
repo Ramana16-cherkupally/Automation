@@ -51,16 +51,3 @@ def health_check():
         "status": "healthy",
         "service": settings.app_name
     }
-
-
-# Legacy endpoints (kept for compatibility)
-@app.get("/users")
-def get_users():
-    logger.info("Fetching users")
-    return ["user1", "user2"]
-
-
-@app.post("/users")
-def create_user(name: str):
-    logger.info(f"Creating user: {name}")
-    return {"user_created": name}

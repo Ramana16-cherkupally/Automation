@@ -3,124 +3,169 @@ from typing import Dict, Any
 
 logger = logging.getLogger(__name__)
 
+# Supported eventType values from Zoho Desk
+EVENT_TICKET_ADD = "Ticket_Add"
+EVENT_TICKET_THREAD_ADD = "Ticket_Thread_Add"
 
-async def process_zoho_webhook(payload: Dict[str, Any]) -> Dict[str, Any]:
+
+async def process_zoho_webhook(event: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Process Zoho Desk webhook payload.
-    
+    Process a single Zoho Desk webhook event.
+
     Args:
-        payload: Webhook payload from Zoho Desk
-        
+        event: A single event object from the Zoho Desk webhook payload array.
+               Expected fields: eventType, payload, eventTime, orgId
+
     Returns:
         Dictionary with processing result
     """
     try:
-        module = payload.get("module", "")
-        action = payload.get("action", "")
-        event_data = payload.get("event", {})
-        
-        logger.info(f"Processing Zoho Desk webhook: module={module}, action={action}")
-        
-        if module != "tickets":
-            logger.warning(f"Unsupported module: {module}")
-            return {
-                "success": False,
-                "message": f"Unsupported module: {module}"
-            }
-        
-        # Handle ticket add event
-        if action == "add":
-            result = await handle_ticket_add(event_data)
-        # Handle ticket update event
-        elif action == "update":
-            result = await handle_ticket_update(event_data)
-        else:
-            logger.warning(f"Unsupported action: {action}")
-            result = {
-                "success": False,
-                "message": f"Unsupported action: {action}"
-            }
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"Error processing webhook: {str(e)}", exc_info=True)
+        event_type: str = event.get("eventType", "")
+        payload: Dict[str, Any] = event.get("payload", {})
+        org_id: str = event.get("orgId", "")
+
+        logger.info(f"Processing Zoho Desk event: eventType={event_type}, orgId={org_id}")
+
+        if event_type == EVENT_TICKET_ADD:
+            result = await handle_ticket_add(payload)
+            logger.info(f"Ticket_Add result: {result}")
+            return result
+
+        if event_type == EVENT_TICKET_THREAD_ADD:
+            result = await handle_thread_add(payload)
+            logger.info(f"Ticket_Thread_Add result: {result}")
+            return result
+
+        logger.warning(f"Unsupported eventType: {event_type}")
         return {
             "success": False,
-            "message": f"Error processing webhook: {str(e)}"
+            "message": f"Unsupported eventType: {event_type}"
+        }
+
+    except Exception as e:
+        logger.error(f"Error processing webhook event: {str(e)}", exc_info=True)
+        return {
+            "success": False,
+            "message": f"Error processing webhook event: {str(e)}"
         }
 
 
-async def handle_ticket_add(ticket_data: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_ticket_add(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Handle ticket.add event from Zoho Desk.
-    
+    Handle Ticket_Add event — a new ticket was created.
+
     Args:
-        ticket_data: Ticket data from webhook
-        
+        payload: The payload sub-object from the Zoho Desk event
+
     Returns:
         Processing result
     """
     try:
-        ticket_id = ticket_data.get("id")
-        subject = ticket_data.get("subject")
-        
-        logger.info(f"New ticket created: id={ticket_id}, subject={subject}")
-        
+        ticket_id: str = payload.get("id", "")
+        subject: str = payload.get("subject", "")
+        contact: Dict[str, Any] = payload.get("contact", {})
+        first_thread: Dict[str, Any] = payload.get("firstThread", {})
+
+        customer_email: str = payload.get("email", "") or contact.get("email", "")
+        customer_name: str = contact.get("lastName", "") or contact.get("firstName", "")
+        channel: str = payload.get("channel", "")
+        department_id: str = payload.get("departmentId", "")
+        ticket_number: str = payload.get("ticketNumber", "")
+        thread_content: str = first_thread.get("content", "")
+        thread_summary: str = first_thread.get("summary", "")
+
+        logger.info(
+            f"New ticket created: id={ticket_id}, ticketNumber={ticket_number}, "
+            f"subject={subject}, email={customer_email}, channel={channel}"
+        )
+
         # TODO: Add business logic here
         # Examples:
         # - Store ticket data in database
         # - Send notifications
         # - Trigger downstream processes
-        # - Validate ticket data
-        
+
         return {
             "success": True,
             "message": f"Ticket {ticket_id} ingested successfully",
             "ticket_id": ticket_id,
-            "event_type": "ticket.add"
+            "event_type": EVENT_TICKET_ADD,
+            "data": {
+                "ticket_id": ticket_id,
+                "ticket_number": ticket_number,
+                "subject": subject,
+                "email": customer_email,
+                "customer_name": customer_name,
+                "channel": channel,
+                "department_id": department_id,
+                "thread_summary": thread_summary,
+                "thread_content": thread_content,
+            }
         }
-        
+
     except Exception as e:
-        logger.error(f"Error handling ticket add: {str(e)}", exc_info=True)
+        logger.error(f"Error handling Ticket_Add: {str(e)}", exc_info=True)
         return {
             "success": False,
-            "message": f"Error handling ticket add: {str(e)}"
+            "message": f"Error handling Ticket_Add: {str(e)}"
         }
 
 
-async def handle_ticket_update(ticket_data: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_thread_add(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Handle ticket.update event from Zoho Desk.
-    
+    Handle Ticket_Thread_Add event — a customer replied on an existing ticket.
+
     Args:
-        ticket_data: Updated ticket data from webhook
-        
+        payload: The payload sub-object from the Zoho Desk event
+
     Returns:
         Processing result
     """
     try:
-        ticket_id = ticket_data.get("id")
-        
-        logger.info(f"Ticket updated: id={ticket_id}")
-        
+        thread_id: str = payload.get("id", "")
+        ticket_id: str = payload.get("ticketId", "")
+        author: Dict[str, Any] = payload.get("author", {})
+
+        direction: str = payload.get("direction", "")
+        channel: str = payload.get("channel", "")
+        content: str = payload.get("content", "")
+        summary: str = payload.get("summary", "")
+        author_email: str = author.get("email", "")
+        author_name: str = author.get("name", "")
+        author_type: str = author.get("type", "")
+
+        logger.info(
+            f"New thread on ticket: ticketId={ticket_id}, threadId={thread_id}, "
+            f"direction={direction}, authorType={author_type}, email={author_email}"
+        )
+
         # TODO: Add business logic here
         # Examples:
-        # - Update ticket data in database
-        # - Track changes
-        # - Trigger conditional workflows
-        # - Validate updated data
-        
+        # - Append thread to existing ticket record in database
+        # - Notify assigned agent
+        # - Trigger AI response pipeline for END_USER messages
+
         return {
             "success": True,
-            "message": f"Ticket {ticket_id} updated successfully",
+            "message": f"Thread {thread_id} on ticket {ticket_id} ingested successfully",
             "ticket_id": ticket_id,
-            "event_type": "ticket.update"
+            "event_type": EVENT_TICKET_THREAD_ADD,
+            "data": {
+                "thread_id": thread_id,
+                "ticket_id": ticket_id,
+                "direction": direction,
+                "channel": channel,
+                "author_email": author_email,
+                "author_name": author_name,
+                "author_type": author_type,
+                "summary": summary,
+                "content": content,
+            }
         }
-        
+
     except Exception as e:
-        logger.error(f"Error handling ticket update: {str(e)}", exc_info=True)
+        logger.error(f"Error handling Ticket_Thread_Add: {str(e)}", exc_info=True)
         return {
             "success": False,
-            "message": f"Error handling ticket update: {str(e)}"
+            "message": f"Error handling Ticket_Thread_Add: {str(e)}"
         }

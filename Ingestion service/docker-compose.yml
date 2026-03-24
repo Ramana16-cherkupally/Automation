@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  ingestion-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: uniglobe-ingestion-service
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=production
+      - APP_NAME=Uniglobe Ingestion Service
+      - APP_VERSION=1.0.0
+      # Add your Zoho Desk credentials here or use .env file
+      # - ZOHO_DESK_API_KEY=${ZOHO_DESK_API_KEY}
+      # - ZOHO_DESK_ORG_ID=${ZOHO_DESK_ORG_ID}
+      # - WEBHOOK_SECRET=${WEBHOOK_SECRET}
+    volumes:
+      - .:/app
+      - ./logs:/app/logs
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
+    networks:
+      - uniglobe-network
+
+networks:
+  uniglobe-network:
+    driver: bridge
