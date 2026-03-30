@@ -2,10 +2,11 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 import httpx
 import jwt
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from jwt.algorithms import RSAAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -130,7 +131,7 @@ async def verify_zoho_jwt(token: str) -> Dict[str, Any]:
         raise jwt.InvalidTokenError(f"No public key found for kid='{kid}'")
 
     logger.info(f"[JWT] Building RSA public key from JWK for kid='{kid}'")
-    public_key = RSAAlgorithm.from_jwk(json.dumps(key_data))
+    public_key = cast(RSAPublicKey, RSAAlgorithm.from_jwk(json.dumps(key_data)))
 
     # Verify signature and expiry; skip audience check since we don't
     # pre-configure the webhookId — the iss/aud are logged for visibility.
