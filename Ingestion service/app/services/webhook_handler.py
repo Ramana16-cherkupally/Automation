@@ -28,12 +28,12 @@ async def process_zoho_webhook(event: Dict[str, Any]) -> Dict[str, Any]:
 
         if event_type == EVENT_TICKET_ADD:
             result = await handle_ticket_add(payload)
-            logger.info(f"Ticket_Add result: {result}")
+            logger.debug(f"Ticket_Add result: {result}")
             return result
 
         if event_type == EVENT_TICKET_THREAD_ADD:
             result = await handle_thread_add(payload)
-            logger.info(f"Ticket_Thread_Add result: {result}")
+            logger.debug(f"Ticket_Thread_Add result: {result}")
             return result
 
         logger.warning(f"Unsupported eventType: {event_type}")

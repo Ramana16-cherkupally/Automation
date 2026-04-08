@@ -25,19 +25,21 @@ async def zoho_desk_webhook(request: Request) -> WebhookResponse:
     Handles all ticket add and update events from Zoho Desk.
     Authentication is handled by the require_zoho_jwt dependency.
     """
-    logger.info(f"[WEBHOOK] Full request headers: {dict(request.headers)}")
+    logger.debug(f"[WEBHOOK] Full request headers: {dict(request.headers)}")
     
-    logger.info(f"[PAYLOAD] Full request body: {await request.json()}")
-
+    logger.debug(f"[PAYLOAD] Full request body: {await request.json()}")
+    
     # return WebhookResponse(
     #     success=True,
-    #     message="Webhook received and processed successfully",)
-    
+    #     message="Webhook received and processed successfully",
+    #     event_id=None,
+    # )
+
     body: Any = await request.json()
     events: List[Dict[str, Any]] = cast(
         List[Dict[str, Any]], body if isinstance(body, list) else [body]
     )
-    logger.info(f"[WEBHOOK] Received {len(events)} event(s)")
+    logger.debug(f"[WEBHOOK] Received {len(events)} event(s)")
 
     results: List[Dict[str, Any]] = []
     for event in events:
@@ -50,7 +52,7 @@ async def zoho_desk_webhook(request: Request) -> WebhookResponse:
                 detail="Missing required field: eventType",
             )
 
-        logger.info(
+        logger.debug(
             f"[WEBHOOK] Processing event: eventType={event_type}, orgId={event.get('orgId')}"
         )
 
@@ -65,7 +67,7 @@ async def zoho_desk_webhook(request: Request) -> WebhookResponse:
 
         results.append(result)
 
-    logger.info("[WEBHOOK] All events processed successfully")
+    logger.debug("[WEBHOOK] All events processed successfully")
 
     return WebhookResponse(
         success=True,

@@ -32,7 +32,7 @@ async def require_zoho_jwt(request: Request) -> Dict[str, Any]:
             detail="Missing X-ZDesk-JWT header",
         )
 
-    logger.info(f"[AUTH] X-ZDesk-JWT present | token_prefix={token[:20]}...")
+    logger.debug(f"[AUTH] X-ZDesk-JWT present | token_prefix={token[:20]}...")
     try:
         claims = await verify_zoho_jwt(token)
     except jwt.InvalidTokenError as e:
