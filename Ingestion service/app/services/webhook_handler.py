@@ -1,6 +1,10 @@
 import logging
 from typing import Dict, Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import Ticket, TicketThread
+
 logger = logging.getLogger(__name__)
 
 # Supported eventType values from Zoho Desk
@@ -8,13 +12,14 @@ EVENT_TICKET_ADD = "Ticket_Add"
 EVENT_TICKET_THREAD_ADD = "Ticket_Thread_Add"
 
 
-async def process_zoho_webhook(event: Dict[str, Any]) -> Dict[str, Any]:
+async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
     """
     Process a single Zoho Desk webhook event.
 
     Args:
         event: A single event object from the Zoho Desk webhook payload array.
                Expected fields: eventType, payload, eventTime, orgId
+        db: Async database session
 
     Returns:
         Dictionary with processing result
@@ -27,12 +32,12 @@ async def process_zoho_webhook(event: Dict[str, Any]) -> Dict[str, Any]:
         logger.info(f"Processing Zoho Desk event: eventType={event_type}, orgId={org_id}")
 
         if event_type == EVENT_TICKET_ADD:
-            result = await handle_ticket_add(payload)
+            result = await handle_ticket_add(payload, db)
             logger.debug(f"Ticket_Add result: {result}")
             return result
 
         if event_type == EVENT_TICKET_THREAD_ADD:
-            result = await handle_thread_add(payload)
+            result = await handle_thread_add(payload, db)
             logger.debug(f"Ticket_Thread_Add result: {result}")
             return result
 
@@ -50,15 +55,10 @@ async def process_zoho_webhook(event: Dict[str, Any]) -> Dict[str, Any]:
         }
 
 
-async def handle_ticket_add(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
     """
     Handle Ticket_Add event — a new ticket was created.
-
-    Args:
-        payload: The payload sub-object from the Zoho Desk event
-
-    Returns:
-        Processing result
+    Persists the ticket to the database.
     """
     try:
         ticket_id: str = payload.get("id", "")
@@ -79,11 +79,21 @@ async def handle_ticket_add(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"subject={subject}, email={customer_email}, channel={channel}"
         )
 
-        # TODO: Add business logic here
-        # Examples:
-        # - Store ticket data in database
-        # - Send notifications
-        # - Trigger downstream processes
+        ticket = Ticket(
+            zoho_ticket_id=ticket_id,
+            ticket_number=ticket_number,
+            subject=subject,
+            customer_email=customer_email,
+            customer_name=customer_name,
+            channel=channel,
+            department_id=department_id,
+            thread_content=thread_content,
+            thread_summary=thread_summary,
+        )
+        db.add(ticket)
+        await db.flush()
+
+        logger.info(f"Ticket {ticket_id} persisted to database")
 
         return {
             "success": True,
@@ -111,15 +121,10 @@ async def handle_ticket_add(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
 
 
-async def handle_thread_add(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_thread_add(payload: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
     """
     Handle Ticket_Thread_Add event — a customer replied on an existing ticket.
-
-    Args:
-        payload: The payload sub-object from the Zoho Desk event
-
-    Returns:
-        Processing result
+    Persists the thread to the database.
     """
     try:
         thread_id: str = payload.get("id", "")
@@ -139,11 +144,21 @@ async def handle_thread_add(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"direction={direction}, authorType={author_type}, email={author_email}"
         )
 
-        # TODO: Add business logic here
-        # Examples:
-        # - Append thread to existing ticket record in database
-        # - Notify assigned agent
-        # - Trigger AI response pipeline for END_USER messages
+        thread = TicketThread(
+            zoho_thread_id=thread_id,
+            zoho_ticket_id=ticket_id,
+            direction=direction,
+            channel=channel,
+            author_email=author_email,
+            author_name=author_name,
+            author_type=author_type,
+            content=content,
+            summary=summary,
+        )
+        db.add(thread)
+        await db.flush()
+
+        logger.info(f"Thread {thread_id} on ticket {ticket_id} persisted to database")
 
         return {
             "success": True,

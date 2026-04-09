@@ -2,10 +2,12 @@ import logging
 from typing import Any, Dict, List, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import require_zoho_jwt
 from app.models import WebhookResponse
 from app.services import process_zoho_webhook
+from app.db import get_db
 
 router = APIRouter(prefix="/webhook", tags=["webhook"])
 
@@ -18,7 +20,7 @@ logger = logging.getLogger(__name__)
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_zoho_jwt)],
 )
-async def zoho_desk_webhook(request: Request) -> WebhookResponse:
+async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)) -> WebhookResponse:
     """
     Webhook endpoint for Zoho Desk ticket events.
 
@@ -56,7 +58,7 @@ async def zoho_desk_webhook(request: Request) -> WebhookResponse:
             f"[WEBHOOK] Processing event: eventType={event_type}, orgId={event.get('orgId')}"
         )
 
-        result = await process_zoho_webhook(event)
+        result = await process_zoho_webhook(event, db)
 
         if not result.get("success"):
             logger.error(f"[WEBHOOK] Processing failed: {result.get('message')}")

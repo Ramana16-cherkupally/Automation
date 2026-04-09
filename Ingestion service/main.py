@@ -1,9 +1,12 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import logging
 
 from app.routers import webhook_router
 from app.config import settings
+from app.db import init_db, close_db
 
 # Configure logging
 logging.basicConfig(
@@ -13,11 +16,23 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage startup and shutdown events."""
+    logger.info("Starting up — initializing database")
+    await init_db()
+    yield
+    logger.info("Shutting down — closing database connections")
+    await close_db()
+
+
 # Create FastAPI app
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    description="Ingestion service for Uniglobe"
+    description="Ingestion service for Uniglobe",
+    lifespan=lifespan,
 )
 
 # Add CORS middleware
