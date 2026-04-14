@@ -27,6 +27,16 @@ class Ticket(Base):
     )
 
 
+class TraceIdMapping(Base):
+    __tablename__ = "trace_id_mapping"
+
+    ticket_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    trace_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class TicketThread(Base):
     __tablename__ = "ticket_threads"
 

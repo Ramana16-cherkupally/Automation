@@ -3,13 +3,12 @@ import os
 from pydantic_settings import BaseSettings
 from typing import Optional
 
-
 def _resolve_env_file() -> list[str]:
     """
     Load the base .env first, then overlay with .env.{ENVIRONMENT}.
     ENVIRONMENT can be set as an OS env var or in the base .env file.
     """
-    env = os.getenv("ENVIRONMENT", "development")
+    env = os.getenv("ENVIRONMENT", "dev")
     env_file = f".env.{env}"
     # Base .env is loaded first; the environment-specific file overrides it
     if os.path.isfile(env_file):
@@ -23,7 +22,7 @@ class Settings(BaseSettings):
     # App settings
     app_name: str = "Uniglobe Ingestion Service"
     app_version: str = "1.0.0"
-    environment: str = "development"
+    environment: str = "dev"
 
     # Zoho Desk settings
     zoho_desk_api_key: Optional[str] = None
@@ -44,7 +43,13 @@ class Settings(BaseSettings):
     aws_secret_access_key: Optional[str] = None
     aws_region: str = "ap-south-1"
     s3_bucket_name: str = ""
+    s3_audit_bucket_name: str = "uniglobe-dev-audit"
     s3_endpoint_url: Optional[str] = None  # For LocalStack or MinIO in development
+
+    @property
+    def resource_prefix(self) -> str:
+        """Canonical prefix for all AWS resources: 'uniglobe-dev' or 'uniglobe-prod'."""
+        return f"uniglobe-{self.environment}"
 
     class Config:
         env_file = _resolve_env_file()

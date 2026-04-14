@@ -12,7 +12,7 @@ engine = create_async_engine(
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
     pool_recycle=settings.db_pool_recycle,
-    echo=settings.environment == "development",
+    echo=settings.environment == "dev",
 )
 
 async_session_factory = async_sessionmaker(

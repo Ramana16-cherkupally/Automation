@@ -22,7 +22,7 @@ def get_session() -> aioboto3.Session:
     return _session
 
 
-def _client_kwargs() -> dict:
+def client_kwargs() -> dict:
     kwargs = {}
     if settings.s3_endpoint_url:
         kwargs["endpoint_url"] = settings.s3_endpoint_url
@@ -32,7 +32,7 @@ def _client_kwargs() -> dict:
 async def upload_file(key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
     """Upload bytes to S3 and return the object key."""
     session = get_session()
-    async with session.client("s3", **_client_kwargs()) as s3:
+    async with session.client("s3", **client_kwargs()) as s3:
         await s3.put_object(
             Bucket=settings.s3_bucket_name,
             Key=key,

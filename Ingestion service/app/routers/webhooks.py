@@ -1,81 +1,190 @@
 import logging
 from typing import Any, Dict, List, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+import jwt
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.deps import require_zoho_jwt
+from app.db import get_db
 from app.models import WebhookResponse
 from app.services import process_zoho_webhook
-from app.db import get_db
+from app.services.auth import verify_zoho_jwt
+from app.services.logging import TraceLogger, resolve_trace_id, flush_logs_to_s3
 
 router = APIRouter(prefix="/webhook", tags=["webhook"])
 
 logger = logging.getLogger(__name__)
 
 
-@router.post(
-    "/zoho-desk",
-    response_model=WebhookResponse,
-    status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_zoho_jwt)],
-)
-async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)) -> WebhookResponse:
+@router.post("/zoho-desk", status_code=status.HTTP_200_OK)
+async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     """
     Webhook endpoint for Zoho Desk ticket events.
 
-    Handles all ticket add and update events from Zoho Desk.
-    Authentication is handled by the require_zoho_jwt dependency.
+    Flow:
+      1. Generate provisional trace ID
+      2. JWKS validation
+         - Fails  → return 401
+         - Passes → continue
+      3. Parse payload, extract ticketId
+      4. Resolve trace_id via Aurora trace_id_mapping
+      5. Process event
+      6. Return 200
     """
-    logger.debug(f"[WEBHOOK] Full request headers: {dict(request.headers)}")
-    
-    logger.debug(f"[PAYLOAD] Full request body: {await request.json()}")
-    
-    # return WebhookResponse(
-    #     success=True,
-    #     message="Webhook received and processed successfully",
-    #     event_id=None,
-    # )
+    tl = TraceLogger(service="ingestion-service")
 
-    body: Any = await request.json()
-    events: List[Dict[str, Any]] = cast(
-        List[Dict[str, Any]], body if isinstance(body, list) else [body]
+    tl.info(
+        step="INIT",
+        message="Provisional trace_id generated",
+        data={"provisional_trace_id": tl.provisional_trace_id},
     )
-    logger.debug(f"[WEBHOOK] Received {len(events)} event(s)")
 
-    results: List[Dict[str, Any]] = []
-    for event in events:
-        event_type: str = event.get("eventType", "")
+    # --- Step 1: JWKS validation ---
+    token = request.headers.get("x-zdesk-jwt")
 
-        if not event_type:
-            logger.warning("[WEBHOOK] Missing eventType in event")
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Missing required field: eventType",
+    if not token:
+        tl.error(
+            step="HMAC_VALIDATION",
+            message="HMAC validation failed. Rejecting request.",
+            data={"header_present": False, "reason": "header_missing"},
+        )
+        tl.finalize(outcome="HMAC_FAILURE", error_summary="X-ZDesk-JWT header missing")
+        await _safe_flush(tl)
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Missing X-ZDesk-JWT header"},
+        )
+
+    try:
+        await verify_zoho_jwt(token)
+    except jwt.InvalidTokenError as e:
+        tl.error(
+            step="HMAC_VALIDATION",
+            message="HMAC validation failed. Rejecting request.",
+            data={
+                "header_present": True,
+                "reason": "signature_mismatch",
+                "error": f"{type(e).__name__}: {e}",
+            },
+        )
+        tl.finalize(outcome="HMAC_FAILURE", error_summary=str(e))
+        await _safe_flush(tl)
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Invalid or expired JWT"},
+        )
+
+    tl.info(
+        step="HMAC_VALIDATION",
+        message="HMAC validation passed",
+        data={"header_present": True},
+    )
+
+    # --- Step 2: Parse payload ---
+    try:
+        body: Any = await request.json()
+        events: List[Dict[str, Any]] = cast(
+            List[Dict[str, Any]], body if isinstance(body, list) else [body]
+        )
+    except Exception as e:
+        tl.error(step="PAYLOAD_PARSE", message="Failed to parse request body", data={"error": str(e)})
+        tl.finalize(outcome="PARSE_FAILURE", error_summary=str(e))
+        await _safe_flush(tl)
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": "Invalid JSON body"},
+        )
+
+    # Use first event to extract ticket_id for trace resolution
+    first_event = events[0] if events else {}
+    event_type = first_event.get("eventType", "")
+    payload = first_event.get("payload", {})
+
+    # Extract ticket_id depending on event type
+    ticket_id: str = payload.get("id", "") or payload.get("ticketId", "")
+
+    payload_size = len(await request.body())
+    tl.info(
+        step="PAYLOAD_PARSE",
+        message="Zoho payload parsed",
+        data={
+            "event_type": event_type,
+            "ticket_id": ticket_id,
+            "payload_size_bytes": payload_size,
+            "event_count": len(events),
+        },
+    )
+    tl.ticket_id = ticket_id or None
+
+    # --- Step 3: Resolve trace_id ---
+    if ticket_id:
+        try:
+            resolved_id = await resolve_trace_id(ticket_id, tl.provisional_trace_id, db, tl)
+            if resolved_id != tl.provisional_trace_id:
+                tl.set_trace_id(resolved_id)
+        except Exception as e:
+            tl.error(
+                step="TRACE_ID_RESOLVE",
+                message="trace_id resolution failed, using provisional",
+                data={"error": str(e)},
             )
 
-        logger.debug(
-            f"[WEBHOOK] Processing event: eventType={event_type}, orgId={event.get('orgId')}"
-        )
+    # --- Step 4: Process events ---
+    results: List[Dict[str, Any]] = []
+    for event in events:
+        et = event.get("eventType", "")
+        if not et:
+            tl.warning(step="PAYLOAD_PARSE", message="Missing eventType in event")
+            tl.finalize(outcome="VALIDATION_FAILURE", error_summary="Missing eventType")
+            await _safe_flush(tl)
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "Missing required field: eventType"},
+            )
 
         result = await process_zoho_webhook(event, db)
 
         if not result.get("success"):
-            logger.error(f"[WEBHOOK] Processing failed: {result.get('message')}")
-            raise HTTPException(
+            tl.error(
+                step="COMPLETE",
+                message=f"Processing failed: {result.get('message')}",
+                data={"event_type": et},
+            )
+            tl.finalize(outcome="PROCESSING_FAILURE", error_summary=result.get("message"))
+            await _safe_flush(tl)
+            return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=result.get("message", "Unknown error"),
+                content={"detail": result.get("message", "Unknown error")},
             )
 
         results.append(result)
 
-    logger.debug("[WEBHOOK] All events processed successfully")
+    # --- Step 5: Success ---
+    tl.info(
+        step="COMPLETE",
+        message="Ingestion complete. Returning HTTP 200.",
+        data={
+            "trace_id": tl.trace_id,
+            "events_processed": len(results),
+        },
+    )
+    tl.finalize(outcome="SUCCESS")
+    await _safe_flush(tl)
 
     return WebhookResponse(
         success=True,
         message=f"Processed {len(results)} event(s) successfully",
         event_id=results[0].get("ticket_id") if results else None,
     )
+
+
+async def _safe_flush(tl: TraceLogger) -> None:
+    """Flush logs to S3, swallowing errors so the HTTP response is never blocked."""
+    try:
+        await flush_logs_to_s3(tl)
+    except Exception:
+        logger.exception("Failed to flush trace logs to S3")
 
 
 @router.get("/health", response_model=Dict[str, str])

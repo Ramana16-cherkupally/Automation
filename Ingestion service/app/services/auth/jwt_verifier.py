@@ -12,7 +12,7 @@ from jwt.algorithms import RSAAlgorithm
 logger = logging.getLogger(__name__)
 
 # Stored at the project root (mounted as /app in Docker)
-JWKS_CACHE_FILE = Path(__file__).parent.parent.parent / "ZDeskKeys.json"
+JWKS_CACHE_FILE = Path(__file__).parent.parent.parent.parent / "ZDeskKeys.json"
 
 _JWKS_URL = "https://desk.zoho.in/.well-known/jwks.json"
 

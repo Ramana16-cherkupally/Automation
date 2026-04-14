@@ -4,7 +4,7 @@ from typing import Any, Dict
 import jwt
 from fastapi import HTTPException, Request, status
 
-from app.services.jwt_verifier import verify_zoho_jwt
+from app.services.auth import verify_zoho_jwt
 
 logger = logging.getLogger(__name__)
 
