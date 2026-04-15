@@ -41,9 +41,9 @@ class Settings(BaseSettings):
     # AWS S3 settings
     aws_access_key_id: Optional[str] = None
     aws_secret_access_key: Optional[str] = None
-    aws_region: str = "ap-south-1"
+    aws_region: str = "ap-south-2"
     s3_bucket_name: str = ""
-    s3_audit_bucket_name: str = "uniglobe-dev-audit"
+    s3_audit_bucket_name: str = "uniglobe-audit"
     s3_endpoint_url: Optional[str] = None  # For LocalStack or MinIO in development
 
     @property

@@ -12,7 +12,7 @@ EVENT_TICKET_ADD = "Ticket_Add"
 EVENT_TICKET_THREAD_ADD = "Ticket_Thread_Add"
 
 
-async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
+async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession, trace_id: str = "") -> Dict[str, Any]:
     """
     Process a single Zoho Desk webhook event.
 
@@ -20,6 +20,7 @@ async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession) -> Dict[
         event: A single event object from the Zoho Desk webhook payload array.
                Expected fields: eventType, payload, eventTime, orgId
         db: Async database session
+        trace_id: Resolved trace ID for this ticket
 
     Returns:
         Dictionary with processing result
@@ -32,12 +33,12 @@ async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession) -> Dict[
         logger.info(f"Processing Zoho Desk event: eventType={event_type}, orgId={org_id}")
 
         if event_type == EVENT_TICKET_ADD:
-            result = await handle_ticket_add(payload, db)
+            result = await handle_ticket_add(payload, db, trace_id)
             logger.debug(f"Ticket_Add result: {result}")
             return result
 
         if event_type == EVENT_TICKET_THREAD_ADD:
-            result = await handle_thread_add(payload, db)
+            result = await handle_thread_add(payload, db, trace_id)
             logger.debug(f"Ticket_Thread_Add result: {result}")
             return result
 
@@ -55,7 +56,7 @@ async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession) -> Dict[
         }
 
 
-async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
+async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession, trace_id: str = "") -> Dict[str, Any]:
     """
     Handle Ticket_Add event — a new ticket was created.
     Persists the ticket to the database.
@@ -121,7 +122,7 @@ async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession) -> Dict[s
         }
 
 
-async def handle_thread_add(payload: Dict[str, Any], db: AsyncSession) -> Dict[str, Any]:
+async def handle_thread_add(payload: Dict[str, Any], db: AsyncSession, trace_id: str = "") -> Dict[str, Any]:
     """
     Handle Ticket_Thread_Add event — a customer replied on an existing ticket.
     Persists the thread to the database.
@@ -147,6 +148,7 @@ async def handle_thread_add(payload: Dict[str, Any], db: AsyncSession) -> Dict[s
         thread = TicketThread(
             zoho_thread_id=thread_id,
             zoho_ticket_id=ticket_id,
+            trace_id=trace_id or None,
             direction=direction,
             channel=channel,
             author_email=author_email,

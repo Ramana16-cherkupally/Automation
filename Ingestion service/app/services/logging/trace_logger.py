@@ -19,11 +19,12 @@ class TraceLogger:
     Logs are flushed to S3 at the end of the request lifecycle.
     """
 
-    def __init__(self, service: str = "ingestion-service", invocation_id: Optional[str] = None):
+    def __init__(self, service: str = "ingestion-service", environment: str = "dev", invocation_id: Optional[str] = None):
         self.provisional_trace_id: str = str(uuid.uuid4())
         self.trace_id: str = self.provisional_trace_id
         self.trace_id_reused: bool = False
         self.service: str = service
+        self.environment: str = environment
         self.invocation_id: str = invocation_id or str(uuid.uuid4())
         self.started_at: datetime = datetime.now(timezone.utc)
         self.ended_at: Optional[datetime] = None
@@ -108,4 +109,4 @@ class TraceLogger:
     def s3_key(self) -> str:
         """Generate the S3 object key for this log file."""
         timestamp = (self.ended_at or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S%f")[:-3] + "Z"
-        return f"logs/{self.trace_id}/ingestion-service/{timestamp}.json"
+        return f"{self.environment}/logs/{self.trace_id}/ingestion-service/{timestamp}.json"

@@ -43,6 +43,7 @@ class TicketThread(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     zoho_thread_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     zoho_ticket_id: Mapped[str] = mapped_column(String(64), index=True)
+    trace_id: Mapped[str] = mapped_column(String(36), nullable=True, index=True)
     direction: Mapped[str] = mapped_column(String(32), nullable=True)
     channel: Mapped[str] = mapped_column(String(64), nullable=True)
     author_email: Mapped[str] = mapped_column(String(256), nullable=True)

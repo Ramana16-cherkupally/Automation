@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.models import WebhookResponse
 from app.services import process_zoho_webhook
+from app.config import settings
 from app.services.auth import verify_zoho_jwt
 from app.services.logging import TraceLogger, resolve_trace_id, flush_logs_to_s3
 
@@ -32,7 +33,7 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
       5. Process event
       6. Return 200
     """
-    tl = TraceLogger(service="ingestion-service")
+    tl = TraceLogger(service="ingestion-service", environment=settings.environment)
 
     tl.info(
         step="INIT",
@@ -143,7 +144,7 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
                 content={"detail": "Missing required field: eventType"},
             )
 
-        result = await process_zoho_webhook(event, db)
+        result = await process_zoho_webhook(event, db, trace_id=tl.trace_id)
 
         if not result.get("success"):
             tl.error(
