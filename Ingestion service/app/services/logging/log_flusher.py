@@ -14,8 +14,8 @@ async def flush_logs_to_s3(tl: TraceLogger) -> None:
     body = json.dumps(tl.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
 
     session = get_session()
-    async with session.client("s3", **client_kwargs()) as s3:
-        await s3.put_object(
+    async with session.client("s3", **client_kwargs()) as s3:  # type: ignore
+        await s3.put_object(  # type: ignore
             Bucket=settings.s3_audit_bucket_name,
             Key=key,
             Body=body,

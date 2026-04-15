@@ -1,7 +1,7 @@
 import logging
-from typing import Optional
+from typing import Dict, Optional
 
-import aioboto3
+import aioboto3 # type: ignore
 
 from app.config import settings
 
@@ -18,22 +18,22 @@ def get_session() -> aioboto3.Session:
             kwargs["aws_access_key_id"] = settings.aws_access_key_id
             kwargs["aws_secret_access_key"] = settings.aws_secret_access_key
         kwargs["region_name"] = settings.aws_region
-        _session = aioboto3.Session(**kwargs)
+        _session = aioboto3.Session(**kwargs)  # type: ignore
     return _session
 
 
-def client_kwargs() -> dict:
+def client_kwargs() -> Dict[str, str]:
     kwargs = {}
     if settings.s3_endpoint_url:
         kwargs["endpoint_url"] = settings.s3_endpoint_url
-    return kwargs
+    return kwargs  # type: ignore
 
 
 async def upload_file(key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
     """Upload bytes to S3 and return the object key."""
     session = get_session()
-    async with session.client("s3", **client_kwargs()) as s3:
-        await s3.put_object(
+    async with session.client("s3", **client_kwargs()) as s3:  # type: ignore
+        await s3.put_object(  # type: ignore
             Bucket=settings.s3_bucket_name,
             Key=key,
             Body=data,
