@@ -141,6 +141,7 @@ async def verify_zoho_jwt(token: str) -> Dict[str, Any]:
             public_key,
             algorithms=["RS256"],
             options={"verify_aud": False},
+            leeway=5,
         )
     except jwt.ExpiredSignatureError:
         logger.warning(f"[JWT] Rejected: token has expired | kid='{kid}'")

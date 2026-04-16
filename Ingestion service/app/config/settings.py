@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     s3_audit_bucket_name: str = "uniglobe-audit"
     s3_endpoint_url: Optional[str] = None  # For LocalStack or MinIO in development
 
+    # AWS SQS settings
+    sqs_ticket_event_queue_url: str = ""
+
     @property
     def resource_prefix(self) -> str:
         """Canonical prefix for all AWS resources: 'uniglobe-dev' or 'uniglobe-prod'."""

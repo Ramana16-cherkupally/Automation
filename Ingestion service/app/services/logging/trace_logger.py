@@ -31,6 +31,7 @@ class TraceLogger:
         self.outcome: Optional[str] = None
         self.ticket_id: Optional[str] = None
         self.error_summary: Optional[str] = None
+        self.data: Optional[dict[str, Any]] = None
         self._seq: int = 0
         self._logs: list[dict[str, Any]] = []
 
@@ -89,7 +90,7 @@ class TraceLogger:
         ended = self.ended_at or datetime.now(timezone.utc)
         duration_ms = int((ended - self.started_at).total_seconds() * 1000)
 
-        return {
+        result: dict[str, Any] = {
             "metadata": {
                 "trace_id": self.trace_id,
                 "provisional_trace_id": self.provisional_trace_id,
@@ -105,6 +106,9 @@ class TraceLogger:
             },
             "logs": self._logs,
         }
+        if self.data is not None:
+            result["data"] = self.data
+        return result
 
     def s3_key(self) -> str:
         """Generate the S3 object key for this log file."""

@@ -1,18 +1,37 @@
-import logging
-from typing import Dict, Any
+from __future__ import annotations
 
+import logging
+from typing import Dict, Any, Optional, TYPE_CHECKING
+
+from bs4 import BeautifulSoup # type: ignore
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Ticket, TicketThread
+from app.services.aws.sqs_client import send_message as sqs_send_message
+
+if TYPE_CHECKING:
+    from app.services.logging.trace_logger import TraceLogger
 
 logger = logging.getLogger(__name__)
+
+
+def strip_html(html: str) -> str:
+    """Strip HTML tags and return plain text."""
+    if not html:
+        return html
+    return BeautifulSoup(html, "html.parser").get_text(separator="\n", strip=True)
+
 
 # Supported eventType values from Zoho Desk
 EVENT_TICKET_ADD = "Ticket_Add"
 EVENT_TICKET_THREAD_ADD = "Ticket_Thread_Add"
 
 
-async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession, trace_id: str = "") -> Dict[str, Any]:
+async def process_zoho_webhook(
+    event: Dict[str, Any],
+    db: AsyncSession,
+    tl: Optional[TraceLogger] = None,
+) -> Dict[str, Any]:
     """
     Process a single Zoho Desk webhook event.
 
@@ -20,7 +39,7 @@ async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession, trace_id
         event: A single event object from the Zoho Desk webhook payload array.
                Expected fields: eventType, payload, eventTime, orgId
         db: Async database session
-        trace_id: Resolved trace ID for this ticket
+        tl: TraceLogger instance for structured logging
 
     Returns:
         Dictionary with processing result
@@ -33,12 +52,12 @@ async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession, trace_id
         logger.info(f"Processing Zoho Desk event: eventType={event_type}, orgId={org_id}")
 
         if event_type == EVENT_TICKET_ADD:
-            result = await handle_ticket_add(payload, db, trace_id)
+            result = await handle_ticket_add(payload, db, tl)
             logger.debug(f"Ticket_Add result: {result}")
             return result
 
         if event_type == EVENT_TICKET_THREAD_ADD:
-            result = await handle_thread_add(payload, db, trace_id)
+            result = await handle_thread_add(payload, db, tl)
             logger.debug(f"Ticket_Thread_Add result: {result}")
             return result
 
@@ -56,11 +75,16 @@ async def process_zoho_webhook(event: Dict[str, Any], db: AsyncSession, trace_id
         }
 
 
-async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession, trace_id: str = "") -> Dict[str, Any]:
+async def handle_ticket_add(
+    payload: Dict[str, Any],
+    db: AsyncSession,
+    tl: Optional[TraceLogger] = None,
+) -> Dict[str, Any]:
     """
     Handle Ticket_Add event — a new ticket was created.
     Persists the ticket to the database.
     """
+    trace_id = tl.trace_id if tl else ""
     try:
         ticket_id: str = payload.get("id", "")
         subject: str = payload.get("subject", "")
@@ -96,6 +120,28 @@ async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession, trace_id:
 
         logger.info(f"Ticket {ticket_id} persisted to database")
 
+        sqs_payload = {
+            "event_type": EVENT_TICKET_ADD,
+            "trace_id": trace_id,
+            "ticket_id": ticket_id,
+            "ticket_number": ticket_number,
+            "subject": subject,
+            "email": customer_email,
+            "customer_name": customer_name,
+            "channel": channel,
+            "department_id": department_id,
+            "thread_summary": thread_summary,
+            "thread_content": strip_html(thread_content),
+        }
+
+        if tl:
+            tl.info(step="SQS_SEND", message="Sending Ticket_Add event to SQS", data={"ticket_id": ticket_id})
+
+        message_id = await sqs_send_message(sqs_payload)
+
+        if tl:
+            tl.info(step="SQS_SEND", message="SQS message sent", data={"ticket_id": ticket_id, "message_id": message_id})
+
         return {
             "success": True,
             "message": f"Ticket {ticket_id} ingested successfully",
@@ -122,11 +168,16 @@ async def handle_ticket_add(payload: Dict[str, Any], db: AsyncSession, trace_id:
         }
 
 
-async def handle_thread_add(payload: Dict[str, Any], db: AsyncSession, trace_id: str = "") -> Dict[str, Any]:
+async def handle_thread_add(
+    payload: Dict[str, Any],
+    db: AsyncSession,
+    tl: Optional[TraceLogger] = None,
+) -> Dict[str, Any]:
     """
     Handle Ticket_Thread_Add event — a customer replied on an existing ticket.
     Persists the thread to the database.
     """
+    trace_id = tl.trace_id if tl else ""
     try:
         thread_id: str = payload.get("id", "")
         ticket_id: str = payload.get("ticketId", "")
@@ -161,6 +212,28 @@ async def handle_thread_add(payload: Dict[str, Any], db: AsyncSession, trace_id:
         await db.flush()
 
         logger.info(f"Thread {thread_id} on ticket {ticket_id} persisted to database")
+
+        sqs_payload = {
+            "event_type": EVENT_TICKET_THREAD_ADD,
+            "trace_id": trace_id,
+            "thread_id": thread_id,
+            "ticket_id": ticket_id,
+            "direction": direction,
+            "channel": channel,
+            "author_email": author_email,
+            "author_name": author_name,
+            "author_type": author_type,
+            "summary": summary,
+            "content": strip_html(content),
+        }
+
+        if tl:
+            tl.info(step="SQS_SEND", message="Sending Ticket_Thread_Add event to SQS", data={"ticket_id": ticket_id, "thread_id": thread_id})
+
+        message_id = await sqs_send_message(sqs_payload)
+
+        if tl:
+            tl.info(step="SQS_SEND", message="SQS message sent", data={"ticket_id": ticket_id, "thread_id": thread_id, "message_id": message_id})
 
         return {
             "success": True,

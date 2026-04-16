@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.models import WebhookResponse
 from app.services import process_zoho_webhook
+from app.services.webhook_handler import EVENT_TICKET_THREAD_ADD
 from app.config import settings
 from app.services.auth import verify_zoho_jwt
 from app.services.logging import TraceLogger, resolve_trace_id, flush_logs_to_s3
@@ -40,6 +41,26 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
         message="Provisional trace_id generated",
         data={"provisional_trace_id": tl.provisional_trace_id},
     )
+
+    # --- Step 0: Capture raw request for audit (stored as top-level key, not in logs) ---
+    raw_body: Any = None
+    try:
+        raw_body = await request.json()
+    except Exception:
+        raw_body = (await request.body()).decode("utf-8", errors="replace")
+
+    tl.data = {
+        "headers": {
+            "x-zdesk-jwt": request.headers.get("x-zdesk-jwt", ""),
+            "content-type": request.headers.get("content-type", ""),
+            "user-agent": request.headers.get("user-agent", ""),
+            "x-zoho-event": request.headers.get("x-zoho-event", ""),
+            "x-forwarded-for": request.headers.get("x-forwarded-for", ""),
+            "cf-connecting-ip": request.headers.get("cf-connecting-ip", ""),
+            "host": request.headers.get("host", ""),
+        },
+        "payload": raw_body,
+    }
 
     # --- Step 1: JWKS validation ---
     token = request.headers.get("x-zdesk-jwt")
@@ -103,7 +124,13 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
     payload = first_event.get("payload", {})
 
     # Extract ticket_id depending on event type
-    ticket_id: str = payload.get("id", "") or payload.get("ticketId", "")
+    # For Ticket_Add the ticket is the top-level "id".
+    # For Ticket_Thread_Add the top-level "id" is the *thread* id;
+    # the actual ticket id lives in "ticketId".
+    if event_type == EVENT_TICKET_THREAD_ADD:
+        ticket_id: str = payload.get("ticketId", "")
+    else:
+        ticket_id: str = payload.get("id", "")
 
     payload_size = len(await request.body())
     tl.info(
@@ -144,7 +171,7 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
                 content={"detail": "Missing required field: eventType"},
             )
 
-        result = await process_zoho_webhook(event, db, trace_id=tl.trace_id)
+        result = await process_zoho_webhook(event, db, tl=tl)
 
         if not result.get("success"):
             tl.error(
