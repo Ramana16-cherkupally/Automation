@@ -22,6 +22,17 @@ def strip_html(html: str) -> str:
     return BeautifulSoup(html, "html.parser").get_text(separator="\n", strip=True)
 
 
+def parse_cc(raw_cc: str) -> list[str]:
+    """Parse CC string like '<a@b.com>,<c@d.com>' into a list of emails."""
+    if not raw_cc:
+        return []
+    return [
+        addr.strip().strip("<>")
+        for addr in raw_cc.split(",")
+        if addr.strip()
+    ]
+
+
 # Supported eventType values from Zoho Desk
 EVENT_TICKET_ADD = "Ticket_Add"
 EVENT_TICKET_THREAD_ADD = "Ticket_Thread_Add"
@@ -98,6 +109,7 @@ async def handle_ticket_add(
         ticket_number: str = payload.get("ticketNumber", "")
         thread_content: str = first_thread.get("content", "")
         thread_summary: str = first_thread.get("summary", "")
+        cc: list[str] = parse_cc(payload.get("cc", ""))
 
         logger.info(
             f"New ticket created: id={ticket_id}, ticketNumber={ticket_number}, "
@@ -120,7 +132,7 @@ async def handle_ticket_add(
 
         logger.info(f"Ticket {ticket_id} persisted to database")
 
-        sqs_payload = {
+        sqs_payload: Dict[str, Any] = {
             "event_type": EVENT_TICKET_ADD,
             "trace_id": trace_id,
             "ticket_id": ticket_id,
@@ -132,6 +144,7 @@ async def handle_ticket_add(
             "department_id": department_id,
             "thread_summary": thread_summary,
             "thread_content": strip_html(thread_content),
+            "cc": cc,
         }
 
         if tl:
@@ -190,6 +203,7 @@ async def handle_thread_add(
         author_email: str = author.get("email", "")
         author_name: str = author.get("name", "")
         author_type: str = author.get("type", "")
+        cc: list[str] = parse_cc(payload.get("cc", ""))
 
         logger.info(
             f"New thread on ticket: ticketId={ticket_id}, threadId={thread_id}, "
@@ -213,7 +227,7 @@ async def handle_thread_add(
 
         logger.info(f"Thread {thread_id} on ticket {ticket_id} persisted to database")
 
-        sqs_payload = {
+        sqs_payload: Dict[str, Any] = {
             "event_type": EVENT_TICKET_THREAD_ADD,
             "trace_id": trace_id,
             "thread_id": thread_id,
@@ -225,6 +239,7 @@ async def handle_thread_add(
             "author_type": author_type,
             "summary": summary,
             "content": strip_html(content),
+            "cc": cc,
         }
 
         if tl:
