@@ -1,0 +1,16 @@
+{
+  "users": [
+    {
+      "id": "user1",
+      "name": "Jane Doe",
+      "bookings": [
+        {
+          "airline": "indigo",
+          "pnr": "ABC123",
+          "lastName": "Doe",
+          "seatPreference": "window"
+        }
+      ]
+    }
+  ]
+}

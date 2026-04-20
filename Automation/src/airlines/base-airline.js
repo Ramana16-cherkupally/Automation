@@ -1,0 +1,34 @@
+class BaseAirline {
+  constructor({ browser, page, logger, config }) {
+    this.browser = browser;
+    this.logger = logger;
+    this.config = config;
+    this.page = page || null;
+  }
+
+  get name() {
+    throw new Error('Subclass must define static `name`');
+  }
+
+  async openSite() {
+    throw new Error('Not implemented: openSite');
+  }
+
+  async findBooking({ pnr, lastName }) {
+    throw new Error('Not implemented: findBooking');
+  }
+
+  async checkIn({ seatPreference } = {}) {
+    throw new Error('Not implemented: checkIn');
+  }
+
+  async downloadBoardingPass({ outputDir }) {
+    throw new Error('Not implemented: downloadBoardingPass');
+  }
+
+  async close() {
+    if (this.page) await this.page.close().catch(() => {});
+  }
+}
+
+module.exports = BaseAirline;
