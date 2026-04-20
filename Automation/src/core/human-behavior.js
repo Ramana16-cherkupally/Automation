@@ -3,7 +3,7 @@ function randomDelay(min = 300, max = 1200) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function humanType(page, selector, text, { min = 60, max = 180 } = {}) {
+async function humanType(page, selector, text, { min = 180, max = 300 } = {}) {
   await page.focus(selector);
   for (const ch of text) {
     await page.keyboard.type(ch);
