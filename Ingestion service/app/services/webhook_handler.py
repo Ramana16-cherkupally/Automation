@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import logging
+from typing import Dict, Any, Optional, TYPE_CHECKING
+
+from bs4 import BeautifulSoup # type: ignore
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import Ticket, TicketThread
+from app.services.aws.sqs_client import send_message as sqs_send_message
+
+if TYPE_CHECKING:
+    from app.services.logging.trace_logger import TraceLogger
+
+logger = logging.getLogger(__name__)
+
+
+def strip_html(html: str) -> str:
+    """Strip HTML tags and return plain text."""
+    if not html:
+        return html
+    return BeautifulSoup(html, "html.parser").get_text(separator="\n", strip=True)
+
+
+def parse_cc(raw_cc: str) -> list[str]:
+    """Parse CC string like '<a@b.com>,<c@d.com>' into a list of emails."""
+    if not raw_cc:
+        return []
+    return [
+        addr.strip().strip("<>")
+        for addr in raw_cc.split(",")
+        if addr.strip()
+    ]
+
+
+# Supported eventType values from Zoho Desk
+EVENT_TICKET_ADD = "Ticket_Add"
+EVENT_TICKET_THREAD_ADD = "Ticket_Thread_Add"
+
+
+async def process_zoho_webhook(
+    event: Dict[str, Any],
+    db: AsyncSession,
+    tl: Optional[TraceLogger] = None,
+) -> Dict[str, Any]:
+    """
+    Process a single Zoho Desk webhook event.
+
+    Args:
+        event: A single event object from the Zoho Desk webhook payload array.
+               Expected fields: eventType, payload, eventTime, orgId
+        db: Async database session
+        tl: TraceLogger instance for structured logging
+
+    Returns:
+        Dictionary with processing result
+    """
+    try:
+        event_type: str = event.get("eventType", "")
+        payload: Dict[str, Any] = event.get("payload", {})
+        org_id: str = event.get("orgId", "")
+
+        logger.info(f"Processing Zoho Desk event: eventType={event_type}, orgId={org_id}")
+
+        if event_type == EVENT_TICKET_ADD:
+            result = await handle_ticket_add(payload, db, tl)
+            logger.debug(f"Ticket_Add result: {result}")
+            return result
+
+        if event_type == EVENT_TICKET_THREAD_ADD:
+            result = await handle_thread_add(payload, db, tl)
+            logger.debug(f"Ticket_Thread_Add result: {result}")
+            return result
+
+        logger.warning(f"Unsupported eventType: {event_type}")
+        return {
+            "success": False,
+            "message": f"Unsupported eventType: {event_type}"
+        }
+
+    except Exception as e:
+        logger.error(f"Error processing webhook event: {str(e)}", exc_info=True)
+        return {
+            "success": False,
+            "message": f"Error processing webhook event: {str(e)}"
+        }
+
+
+async def handle_ticket_add(
+    payload: Dict[str, Any],
+    db: AsyncSession,
+    tl: Optional[TraceLogger] = None,
+) -> Dict[str, Any]:
+    """
+    Handle Ticket_Add event — a new ticket was created.
+    Persists the ticket to the database.
+    """
+    trace_id = tl.trace_id if tl else ""
+    try:
+        ticket_id: str = payload.get("id", "")
+        subject: str = payload.get("subject", "")
+        contact: Dict[str, Any] = payload.get("contact", {})
+        first_thread: Dict[str, Any] = payload.get("firstThread", {})
+
+        customer_email: str = payload.get("email", "") or contact.get("email", "")
+        customer_name: str = contact.get("lastName", "") or contact.get("firstName", "")
+        channel: str = payload.get("channel", "")
+        department_id: str = payload.get("departmentId", "")
+        ticket_number: str = payload.get("ticketNumber", "")
+        thread_content: str = first_thread.get("content", "")
+        thread_summary: str = first_thread.get("summary", "")
+        cc: list[str] = parse_cc(payload.get("cc", ""))
+
+        logger.info(
+            f"New ticket created: id={ticket_id}, ticketNumber={ticket_number}, "
+            f"subject={subject}, email={customer_email}, channel={channel}"
+        )
+
+        ticket = Ticket(
+            zoho_ticket_id=ticket_id,
+            ticket_number=ticket_number,
+            subject=subject,
+            customer_email=customer_email,
+            customer_name=customer_name,
+            channel=channel,
+            department_id=department_id,
+            thread_content=thread_content,
+            thread_summary=thread_summary,
+        )
+        db.add(ticket)
+        await db.flush()
+
+        logger.info(f"Ticket {ticket_id} persisted to database")
+
+        first_thread_author: Dict[str, Any] = first_thread.get("author", {})
+
+        sqs_payload: Dict[str, Any] = {
+            "event_type": EVENT_TICKET_ADD,
+            "trace_id": trace_id,
+            "ticket_id": ticket_id,
+            "channel": channel,
+            "cc": cc,
+            "author": {
+                "email": first_thread_author.get("email", "") or customer_email,
+                "name": first_thread_author.get("name", "") or customer_name,
+                "type": first_thread_author.get("type", ""),
+            },
+            "message": {
+                "content": strip_html(thread_content),
+                "summary": thread_summary,
+            },
+            "ticket": {
+                "ticket_number": ticket_number,
+                "subject": subject,
+                "department_id": department_id,
+            },
+        }
+
+        if tl:
+            tl.info(step="SQS_SEND", message="Sending Ticket_Add event to SQS", data={"ticket_id": ticket_id})
+
+        message_id = await sqs_send_message(sqs_payload)
+
+        if tl:
+            tl.info(step="SQS_SEND", message="SQS message sent", data={"ticket_id": ticket_id, "message_id": message_id})
+
+        return {
+            "success": True,
+            "message": f"Ticket {ticket_id} ingested successfully",
+            "ticket_id": ticket_id,
+            "event_type": EVENT_TICKET_ADD,
+            "data": {
+                "ticket_id": ticket_id,
+                "ticket_number": ticket_number,
+                "subject": subject,
+                "email": customer_email,
+                "customer_name": customer_name,
+                "channel": channel,
+                "department_id": department_id,
+                "thread_summary": thread_summary,
+                "thread_content": thread_content,
+            }
+        }
+
+    except Exception as e:
+        logger.error(f"Error handling Ticket_Add: {str(e)}", exc_info=True)
+        return {
+            "success": False,
+            "message": f"Error handling Ticket_Add: {str(e)}"
+        }
+
+
+async def handle_thread_add(
+    payload: Dict[str, Any],
+    db: AsyncSession,
+    tl: Optional[TraceLogger] = None,
+) -> Dict[str, Any]:
+    """
+    Handle Ticket_Thread_Add event — a customer replied on an existing ticket.
+    Persists the thread to the database.
+    """
+    trace_id = tl.trace_id if tl else ""
+    try:
+        thread_id: str = payload.get("id", "")
+        ticket_id: str = payload.get("ticketId", "")
+        author: Dict[str, Any] = payload.get("author", {})
+
+        direction: str = payload.get("direction", "")
+        channel: str = payload.get("channel", "")
+        content: str = payload.get("content", "")
+        summary: str = payload.get("summary", "")
+        author_email: str = author.get("email", "")
+        author_name: str = author.get("name", "")
+        author_type: str = author.get("type", "")
+        cc: list[str] = parse_cc(payload.get("cc", ""))
+
+        logger.info(
+            f"New thread on ticket: ticketId={ticket_id}, threadId={thread_id}, "
+            f"direction={direction}, authorType={author_type}, email={author_email}"
+        )
+
+        thread = TicketThread(
+            zoho_thread_id=thread_id,
+            zoho_ticket_id=ticket_id,
+            trace_id=trace_id or None,
+            direction=direction,
+            channel=channel,
+            author_email=author_email,
+            author_name=author_name,
+            author_type=author_type,
+            content=content,
+            summary=summary,
+        )
+        db.add(thread)
+        await db.flush()
+
+        logger.info(f"Thread {thread_id} on ticket {ticket_id} persisted to database")
+
+        sqs_payload: Dict[str, Any] = {
+            "event_type": EVENT_TICKET_THREAD_ADD,
+            "trace_id": trace_id,
+            "ticket_id": ticket_id,
+            "channel": channel,
+            "cc": cc,
+            "author": {
+                "email": author_email,
+                "name": author_name,
+                "type": author_type,
+            },
+            "message": {
+                "content": strip_html(content),
+                "summary": summary,
+            },
+            "thread": {
+                "thread_id": thread_id,
+                "direction": direction,
+            },
+        }
+
+        if tl:
+            tl.info(step="SQS_SEND", message="Sending Ticket_Thread_Add event to SQS", data={"ticket_id": ticket_id, "thread_id": thread_id})
+
+        message_id = await sqs_send_message(sqs_payload)
+
+        if tl:
+            tl.info(step="SQS_SEND", message="SQS message sent", data={"ticket_id": ticket_id, "thread_id": thread_id, "message_id": message_id})
+
+        return {
+            "success": True,
+            "message": f"Thread {thread_id} on ticket {ticket_id} ingested successfully",
+            "ticket_id": ticket_id,
+            "event_type": EVENT_TICKET_THREAD_ADD,
+            "data": {
+                "thread_id": thread_id,
+                "ticket_id": ticket_id,
+                "direction": direction,
+                "channel": channel,
+                "author_email": author_email,
+                "author_name": author_name,
+                "author_type": author_type,
+                "summary": summary,
+                "content": content,
+            }
+        }
+
+    except Exception as e:
+        logger.error(f"Error handling Ticket_Thread_Add: {str(e)}", exc_info=True)
+        return {
+            "success": False,
+            "message": f"Error handling Ticket_Thread_Add: {str(e)}"
+        }
