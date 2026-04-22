@@ -7,10 +7,12 @@ import logging
 from app.routers import webhook_router
 from app.config import settings
 from app.db import init_db, close_db
+from app.services.aws.s3_client import close_client as close_s3
+from app.services.aws.sqs_client import close_client as close_sqs
 
-# Configure logging
+# Configure logging — DEBUG outside prod, INFO in prod
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO if settings.environment == "prod" else logging.DEBUG,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 
@@ -23,7 +25,9 @@ async def lifespan(app: FastAPI):
     logger.info("Starting up — initializing database")
     await init_db()
     yield
-    logger.info("Shutting down — closing database connections")
+    logger.info("Shutting down — closing connections")
+    await close_sqs()
+    await close_s3()
     await close_db()
 
 
