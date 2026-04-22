@@ -132,19 +132,28 @@ async def handle_ticket_add(
 
         logger.info(f"Ticket {ticket_id} persisted to database")
 
+        first_thread_author: Dict[str, Any] = first_thread.get("author", {})
+
         sqs_payload: Dict[str, Any] = {
             "event_type": EVENT_TICKET_ADD,
             "trace_id": trace_id,
             "ticket_id": ticket_id,
-            "ticket_number": ticket_number,
-            "subject": subject,
-            "email": customer_email,
-            "customer_name": customer_name,
             "channel": channel,
-            "department_id": department_id,
-            "thread_summary": thread_summary,
-            "thread_content": strip_html(thread_content),
             "cc": cc,
+            "author": {
+                "email": first_thread_author.get("email", "") or customer_email,
+                "name": first_thread_author.get("name", "") or customer_name,
+                "type": first_thread_author.get("type", ""),
+            },
+            "message": {
+                "content": strip_html(thread_content),
+                "summary": thread_summary,
+            },
+            "ticket": {
+                "ticket_number": ticket_number,
+                "subject": subject,
+                "department_id": department_id,
+            },
         }
 
         if tl:
@@ -230,16 +239,22 @@ async def handle_thread_add(
         sqs_payload: Dict[str, Any] = {
             "event_type": EVENT_TICKET_THREAD_ADD,
             "trace_id": trace_id,
-            "thread_id": thread_id,
             "ticket_id": ticket_id,
-            "direction": direction,
             "channel": channel,
-            "author_email": author_email,
-            "author_name": author_name,
-            "author_type": author_type,
-            "summary": summary,
-            "content": strip_html(content),
             "cc": cc,
+            "author": {
+                "email": author_email,
+                "name": author_name,
+                "type": author_type,
+            },
+            "message": {
+                "content": strip_html(content),
+                "summary": summary,
+            },
+            "thread": {
+                "thread_id": thread_id,
+                "direction": direction,
+            },
         }
 
         if tl:

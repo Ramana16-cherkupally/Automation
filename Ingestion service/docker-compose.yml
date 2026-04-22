@@ -23,7 +23,7 @@ services:
     volumes:
       - .:/app
       - ./logs:/app/logs
-    command: bash -c "alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000 --reload --log-level debug"
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --log-level debug
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -58,4 +58,4 @@ volumes:
 
 networks:
   uniglobe-network:
-    driver: bridge
+    name: uniglobe_ingestion-network

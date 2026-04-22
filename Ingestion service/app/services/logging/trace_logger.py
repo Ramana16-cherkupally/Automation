@@ -113,4 +113,4 @@ class TraceLogger:
     def s3_key(self) -> str:
         """Generate the S3 object key for this log file."""
         timestamp = (self.ended_at or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S%f")[:-3] + "Z"
-        return f"{self.environment}/logs/{self.trace_id}/ingestion-service/{timestamp}.json"
+        return f"{self.environment}/logs/{self.trace_id}/{self.service}/{timestamp}.json"
