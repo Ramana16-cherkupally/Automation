@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     sqs_ticket_event_queue_url: str = ""
     sqs_endpoint_url: Optional[str] = None  # For LocalStack in development
 
+    # AWS SQS — downstream inbox queue for validated, employee-authored messages
+    sqs_inbox_queue_url: str = ""
+
     # SQS poller tuning (used by the local poller; Lambda event source ignores these)
     sqs_max_messages: int = 10          # 1..10
     sqs_wait_time_seconds: int = 20     # long-poll window, 0..20

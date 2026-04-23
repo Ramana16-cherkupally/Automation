@@ -3,6 +3,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from app.config import settings
+from app.services.aws.sqs_client import send_message
 from app.services.employee_validator import validate_author_is_employee
 from app.services.logging import TraceLogger, flush_logs_to_s3
 from app.services.zoho import associate_tag
@@ -86,7 +87,20 @@ async def process_message(body: str) -> None:
             tl.finalize(outcome=outcome)
             return
 
-        # TODO: route into the resolver pipeline (fetch context, call LLM, post reply, etc.)
+        # Forward the validated payload (verbatim) to the downstream inbox queue.
+        inbox_url = settings.sqs_inbox_queue_url
+        if not inbox_url:
+            raise RuntimeError("SQS_INBOX_QUEUE_URL is not configured")
+        resp = await send_message(inbox_url, body)
+        tl.info(
+            step="SQS_FORWARD",
+            message="Forwarded message to inbox queue",
+            data={
+                "queue_url": inbox_url,
+                "message_id": resp.get("MessageId"),
+                "ticket_id": ticket_id,
+            },
+        )
 
         tl.finalize(outcome="SUCCESS")
 
