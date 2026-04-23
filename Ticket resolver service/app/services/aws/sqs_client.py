@@ -78,3 +78,12 @@ async def delete_message(receipt_handle: str) -> None:
         QueueUrl=settings.sqs_ticket_event_queue_url,
         ReceiptHandle=receipt_handle,
     )
+
+
+async def send_message(queue_url: str, body: str) -> Dict[str, Any]:
+    """Publish a raw string body to the given SQS queue."""
+    sqs = await _get_client()
+    return await sqs.send_message(  # type: ignore
+        QueueUrl=queue_url,
+        MessageBody=body,
+    )
