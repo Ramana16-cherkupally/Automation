@@ -52,16 +52,3 @@ async def close_client() -> None:
     if _s3_client is not None:
         await _s3_client.__aexit__(None, None, None)
         _s3_client = None
-
-
-async def upload_file(key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
-    """Upload bytes to S3 and return the object key."""
-    s3 = await _get_client()
-    await s3.put_object(
-        Bucket=settings.s3_bucket_name,
-        Key=key,
-        Body=data,
-        ContentType=content_type,
-    )
-    logger.info(f"Uploaded s3://{settings.s3_bucket_name}/{key}")
-    return key
