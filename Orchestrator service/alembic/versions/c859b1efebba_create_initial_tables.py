@@ -1,7 +1,7 @@
-"""create resolver tables
+"""create initial tables
 
 Revision ID: c859b1efebba
-Revises: e3fb7ad925e3
+Revises:
 Create Date: 2026-04-21 10:09:58.387606
 
 """
@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = 'c859b1efebba'
-down_revision: Union[str, None] = 'e3fb7ad925e3'
+down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

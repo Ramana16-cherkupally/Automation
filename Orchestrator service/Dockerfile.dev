@@ -1,0 +1,22 @@
+# Lightweight development image — NOT for Lambda deployment.
+# Runs alembic migrations on startup and then idles, so the container can be
+# `docker exec`'d into for ad-hoc migration / shell work. Replace the idle
+# `tail -f /dev/null` with the local SQS poller once it's added.
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --upgrade pip && pip install -r requirements.txt
+
+COPY . .
+
+CMD ["bash", "-c", "alembic upgrade head && tail -f /dev/null"]
