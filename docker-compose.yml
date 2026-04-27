@@ -1,0 +1,4 @@
+include:
+  - path: ./Orchestrator service/docker-compose.yml
+  - path: ./Ingestion service/docker-compose.yml
+  - path: ./Ticket resolver service/docker-compose.yml

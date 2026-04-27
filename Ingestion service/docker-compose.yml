@@ -9,17 +9,16 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - ENVIRONMENT=local
+      - ENVIRONMENT=dev
       - APP_NAME=Uniglobe Ingestion Service
       - APP_VERSION=1.0.0
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/uniglobe
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@host.docker.internal:5432/uniglobe
       # Add your Zoho Desk credentials here or use .env file
       # - ZOHO_DESK_API_KEY=${ZOHO_DESK_API_KEY}
       # - ZOHO_DESK_ORG_ID=${ZOHO_DESK_ORG_ID}
       # - WEBHOOK_SECRET=${WEBHOOK_SECRET}
-    depends_on:
-      postgres:
-        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - .:/app
       - ./logs:/app/logs
@@ -33,28 +32,6 @@ services:
       start_period: 5s
     networks:
       - uniglobe-network
-
-  postgres:
-    image: postgres:16-alpine
-    container_name: uniglobe-postgres
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
-      - POSTGRES_DB=uniglobe
-    ports:
-      - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-    networks:
-      - uniglobe-network
-
-volumes:
-  pgdata:
 
 networks:
   uniglobe-network:

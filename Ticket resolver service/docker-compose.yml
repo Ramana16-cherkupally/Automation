@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile.dev
     container_name: uniglobe-ticket-resolver-service
     environment:
-      - ENVIRONMENT=local
+      - ENVIRONMENT=dev
       - APP_NAME=Uniglobe Ticket Resolver Service
       - APP_VERSION=1.0.0
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres@host.docker.internal:5432/uniglobe
@@ -15,7 +15,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - .:/app
-    command: bash -c "alembic upgrade head && python -m app.poller"
+    command: python -m app.poller
     restart: unless-stopped
     networks:
       - uniglobe-network
@@ -23,4 +23,3 @@ services:
 networks:
   uniglobe-network:
     name: uniglobe_ingestion-network
-    external: true
