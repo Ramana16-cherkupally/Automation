@@ -13,6 +13,7 @@ import signal
 from typing import Optional
 
 from app.config import settings
+from app.services.aws.s3_client import close_client as close_s3
 from app.services.aws.sqs_client import close_client, delete_message, receive_messages
 from app.services.sqs_consumer import process_message
 
@@ -91,6 +92,7 @@ async def _main() -> None:
         await poll_loop()
     finally:
         await close_client()
+        await close_s3()
 
 
 if __name__ == "__main__":
@@ -98,6 +100,9 @@ if __name__ == "__main__":
         level=logging.INFO if settings.environment == "prod" else logging.DEBUG,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    # Quiet AWS SDK chatter on every long-poll cycle; app loggers stay at DEBUG.
+    for noisy in ("botocore", "aiobotocore", "boto3", "urllib3", "s3transfer"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     try:
         asyncio.run(_main())
     except KeyboardInterrupt:
