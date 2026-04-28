@@ -100,6 +100,9 @@ if __name__ == "__main__":
         level=logging.INFO if settings.environment == "prod" else logging.DEBUG,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    # Quiet AWS SDK chatter on every long-poll cycle; app loggers stay at DEBUG.
+    for noisy in ("botocore", "aiobotocore", "boto3", "urllib3", "s3transfer"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     try:
         asyncio.run(_main())
     except KeyboardInterrupt:
