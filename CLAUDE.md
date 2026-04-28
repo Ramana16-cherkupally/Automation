@@ -2,11 +2,12 @@
 
 ## Project Overview
 
-Uniglobe is a two-service backend system that ingests and resolves support tickets from Zoho Desk.
+Uniglobe is a three-service backend system that ingests, orchestrates, and resolves support tickets from Zoho Desk.
 
 | Service | Directory | Runtime | Deployment |
 |---|---|---|---|
 | Ingestion Service | `Ingestion service/` | FastAPI + Uvicorn | Docker (port 8000) |
+| Orchestrator Service | `Orchestrator service/` | FastAPI + Uvicorn | Docker (port 8002) |
 | Ticket Resolver Service | `Ticket resolver service/` | FastAPI + Mangum | AWS Lambda |
 
 ---
@@ -77,6 +78,34 @@ Both `handle_ticket_add()` and `handle_thread_add()` in `webhook_handler.py` hav
 
 ---
 
+## Orchestrator Service
+
+A FastAPI + Uvicorn app that runs in dual mode: it exposes HTTP APIs **and** consumes messages from an SQS inbox queue. Specific orchestration activities are TBD — they will be defined as the service grows.
+
+### Running locally
+
+```bash
+cd "Orchestrator service"
+pip install -r requirements.txt
+uvicorn main:app --reload --port 8002
+```
+
+### Key files
+
+| File | Purpose |
+|---|---|
+| `main.py` | FastAPI app entry point; also hosts the SQS consumer loop |
+| `app/config/` | Pydantic settings |
+| `app/services/sqs_consumer.py` | SQS inbox queue consumer / message handler |
+| `app/db/` | SQLAlchemy session + models |
+| `alembic/` | Migrations (see migration ownership note below) |
+
+### API endpoints
+
+TBD — endpoints will be added as orchestration activities are defined.
+
+---
+
 ## Ticket Resolver Service
 
 A FastAPI app deployed to AWS Lambda via Mangum. Currently scaffolded — no routes beyond health checks.
@@ -115,7 +144,8 @@ uvicorn main:app --reload --port 8001
 
 ```
 Uniglobe/
-├── Ingestion service/      # Webhook receiver (Docker)
+├── Ingestion service/       # Webhook receiver (Docker)
+├── Orchestrator service/    # SQS consumer + APIs (Docker)
 ├── Ticket resolver service/ # AI resolution worker (Lambda)
 ├── README.md
 └── DOCKER.md
