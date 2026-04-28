@@ -47,6 +47,14 @@ class Settings(BaseSettings):
     sqs_wait_time_seconds: int = 20     # long-poll window, 0..20
     sqs_visibility_timeout: int = 60    # seconds
 
+    # Zoho Desk OAuth client credentials (used to post replies back to Zoho)
+    zoho_desk_client_id: Optional[str] = None
+    zoho_desk_client_secret: Optional[str] = None
+    zoho_desk_refresh_token: Optional[str] = None
+    zoho_desk_org_id: Optional[str] = None
+    zoho_accounts_base_url: str = "https://accounts.zoho.in"
+    zoho_desk_base_url: str = "https://desk.zoho.in"
+
     class Config:
         env_file = _resolve_env_file()
         env_file_encoding = "utf-8"
