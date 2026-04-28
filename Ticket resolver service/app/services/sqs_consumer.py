@@ -87,11 +87,19 @@ async def process_message(body: str) -> None:
             tl.finalize(outcome=outcome)
             return
 
-        # Forward the validated payload (verbatim) to the downstream inbox queue.
+        # Forward the validated event to the downstream inbox queue, wrapped in
+        # an envelope that hoists event_type/ticket_id/trace_id to the top level
+        # alongside the original payload.
         inbox_url = settings.sqs_inbox_queue_url
         if not inbox_url:
             raise RuntimeError("SQS_INBOX_QUEUE_URL is not configured")
-        resp = await send_message(inbox_url, body)
+        envelope: Dict[str, Any] = {
+            "event_type": event_type,
+            "ticket_id": ticket_id,
+            "trace_id": trace_id,
+            "payload": payload,
+        }
+        resp = await send_message(inbox_url, json.dumps(envelope, ensure_ascii=False))
         tl.info(
             step="SQS_FORWARD",
             message="Forwarded message to inbox queue",
@@ -99,6 +107,7 @@ async def process_message(body: str) -> None:
                 "queue_url": inbox_url,
                 "message_id": resp.get("MessageId"),
                 "ticket_id": ticket_id,
+                "envelope": envelope,
             },
         )
 
