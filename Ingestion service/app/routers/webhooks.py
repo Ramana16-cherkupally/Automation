@@ -12,7 +12,7 @@ from app.services import process_zoho_webhook
 from app.services.webhook_handler import EVENT_TICKET_THREAD_ADD
 from app.config import settings
 from app.services.auth import verify_zoho_jwt
-from app.services.logging import TraceLogger, resolve_trace_id, flush_logs_to_s3
+from app.services.logging import TraceLogger, flush_logs_to_s3
 
 router = APIRouter(prefix="/webhook", tags=["webhook"])
 
@@ -25,21 +25,20 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
     Webhook endpoint for Zoho Desk ticket events.
 
     Flow:
-      1. Generate provisional trace ID
+      1. Mint a per-request trace_id
       2. JWKS validation
-         - Fails  → return 401
+         - Fails  → return 401 (logs flushed under `unauthorised-requests/`)
          - Passes → continue
       3. Parse payload, extract ticketId
-      4. Resolve trace_id via Aurora trace_id_mapping
-      5. Process event
-      6. Return 200
+      4. Process event
+      5. Return 200
     """
     tl = TraceLogger(service="ingestion-service", environment=settings.environment)
 
     tl.info(
         step="INIT",
-        message="Provisional trace_id generated",
-        data={"provisional_trace_id": tl.provisional_trace_id},
+        message="trace_id generated",
+        data={"trace_id": tl.trace_id},
     )
 
     # --- Step 0: Capture raw request for audit (stored as top-level key, not in logs) ---
@@ -145,20 +144,7 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
     )
     tl.ticket_id = ticket_id or None
 
-    # --- Step 3: Resolve trace_id ---
-    if ticket_id:
-        try:
-            resolved_id = await resolve_trace_id(ticket_id, tl.provisional_trace_id, db, tl)
-            if resolved_id != tl.provisional_trace_id:
-                tl.set_trace_id(resolved_id)
-        except Exception as e:
-            tl.error(
-                step="TRACE_ID_RESOLVE",
-                message="trace_id resolution failed, using provisional",
-                data={"error": str(e)},
-            )
-
-    # --- Step 4: Process events ---
+    # --- Step 3: Process events ---
     results: List[Dict[str, Any]] = []
     for event in events:
         et = event.get("eventType", "")
@@ -188,7 +174,7 @@ async def zoho_desk_webhook(request: Request, db: AsyncSession = Depends(get_db)
 
         results.append(result)
 
-    # --- Step 5: Success ---
+    # --- Step 4: Success ---
     tl.info(
         step="COMPLETE",
         message="Ingestion complete. Returning HTTP 200.",
