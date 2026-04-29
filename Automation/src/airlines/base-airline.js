@@ -1,9 +1,10 @@
 class BaseAirline {
-  constructor({ browser, page, logger, config }) {
+  constructor({ browser, page, logger, config, runId }) {
     this.browser = browser;
     this.logger = logger;
     this.config = config;
     this.page = page || null;
+    this._currentRunId = runId;  // Store runId for error screenshots
   }
 
   get name() {
@@ -43,6 +44,25 @@ class BaseAirline {
       return file;
     } catch (e) {
       this.logger.warn({ err: e.message }, 'failure screenshot failed (non-fatal)');
+      return null;
+    }
+  }
+
+  // Capture error state screenshot for specific error cases (popup, form error, download error, etc)
+  async _captureErrorScreenshot(runId, errorType) {
+    if (!this.page) return null;
+    try {
+      const fs = require('fs');
+      const path = require('path');
+      const dir = path.join(process.cwd(), 'logs', runId);
+      fs.mkdirSync(dir, { recursive: true });
+      const timestamp = new Date().toISOString().slice(11, 19).replace(/:/g, '-');
+      const file = path.join(dir, `error-${errorType}-${timestamp}.png`);
+      await this.page.screenshot({ path: file, fullPage: false });
+      this.logger.info({ file, errorType }, 'error screenshot captured');
+      return file;
+    } catch (e) {
+      this.logger.warn({ err: e.message, errorType }, 'error screenshot failed (non-fatal)');
       return null;
     }
   }

@@ -51,7 +51,7 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
   }
   runLog.info('browser launched');
 
-  const instance = new AirlineClass({ browser, page: preMadePage, logger: runLog, config });
+  const instance = new AirlineClass({ browser, page: preMadePage, logger: runLog, config, runId });
   const keepOpen = stopAfter === 'findBooking' || stopAfter === 'checkIn';
   try {
     runLog.info('step: openSite');
@@ -89,6 +89,8 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
   } catch (err) {
     if (isAlreadyCheckedInError(err)) {
       runLog.warn({ reason: err.message }, 'run ended early: check-in already done or web check-in closed — closing browser');
+      // Still capture screenshot for expected-but-important states (web check-in closed, check-in already done, etc)
+      await instance._saveFailureScreenshot(runId).catch(() => {});
       return { ok: true, skipped: true, reason: err.message };
     }
     runLog.error({ err: err.message, stack: err.stack }, 'run failed');
