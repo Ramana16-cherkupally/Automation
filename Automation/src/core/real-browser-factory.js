@@ -6,7 +6,10 @@ async function launchRealBrowser({ proxy } = {}) {
     turnstile: true,
     fingerprint: true,
     tf: true,
-    args: ['--start-maximized'],
+    args: [
+      '--start-maximized',
+      '--test-type',
+    ],
     customConfig: {},
     connectOption: { defaultViewport: null },
     plugins: [],
