@@ -130,5 +130,40 @@ process.on('unhandledRejection', suppressEpermLighthouse);
 
   console.table(results);
 
+  // Save summary to CSV and JSON files
+  const summaryDir = path.resolve(process.cwd(), 'data', 'batch-summaries');
+  try {
+    fs.mkdirSync(summaryDir, { recursive: true });
+
+    const batchStartISO = new Date(batchStart).toISOString().replace(/[:.]/g, '-').slice(0, -5);
+    const csvPath = path.join(summaryDir, `batch-summary-${batchStartISO}.csv`);
+    const jsonPath = path.join(summaryDir, `batch-summary-${batchStartISO}.json`);
+
+    // Save as CSV
+    const csvHeaders = Object.keys(results[0]);
+    const csvLines = [csvHeaders.join(',')];
+    results.forEach(row => {
+      csvLines.push(csvHeaders.map(h => {
+        const val = String(row[h] || '').replace(/"/g, '""');
+        return val.includes(',') || val.includes('"') ? `"${val}"` : val;
+      }).join(','));
+    });
+    fs.writeFileSync(csvPath, csvLines.join('\n'), 'utf8');
+    console.log(`\n✓ CSV summary saved: ${csvPath}`);
+
+    // Save as JSON
+    const jsonData = {
+      batchStart: new Date(batchStart).toISOString(),
+      batchEnd: new Date().toISOString(),
+      totalTime: fmt(totalTime),
+      summary: { SUCCESS: successCnt, SKIPPED: skippedCnt, FAILED: failedCnt, total },
+      results
+    };
+    fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf8');
+    console.log(`✓ JSON summary saved: ${jsonPath}\n`);
+  } catch (e) {
+    console.warn(`Warning: Failed to save summary files: ${e.message}`);
+  }
+
   process.exit(failedCnt > 0 ? 1 : 0);
 })();
