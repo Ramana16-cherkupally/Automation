@@ -4,6 +4,8 @@ const { launchBrowser } = require('./core/browser-factory');
 const { launchRealBrowser } = require('./core/real-browser-factory');
 const { notifySuccess, notifyFailure } = require('./services/notifier');
 const { saveBoardingPass } = require('./services/pdf');
+const { associateTag } = require('./services/zoho-desk');
+const { tagsForError } = require('./services/error-tags');
 const { retry } = require('./utils/retry');
 const logger = require('./utils/logger');
 const { createRunLogger } = logger;
@@ -26,10 +28,11 @@ function makeRunId(airline, pnr) {
   return `${date}_${time}_${airline}_${pnr}`;
 }
 
-async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false }) {
+async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, ticketId }) {
   const runId = makeRunId(airline, pnr);
   const runLog = createRunLogger(runId);
-  runLog.info({ runId, airline, pnr, lastName, isGoingJourney, isReturnJourney }, 'run started');
+  runLog.info({ runId, airline, pnr, lastName, isGoingJourney, isReturnJourney, ticketId }, 'run started');
+  let stage = 'init';
 
   const { Module: AirlineClass, config } = loadAirline(airline);
   let browser;
@@ -54,10 +57,12 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
   const instance = new AirlineClass({ browser, page: preMadePage, logger: runLog, config, runId });
   const keepOpen = stopAfter === 'findBooking' || stopAfter === 'checkIn';
   try {
+    stage = 'openSite';
     runLog.info('step: openSite');
     await retry(() => instance.openSite(), { attempts: 3 });
     runLog.info('step: openSite — done');
 
+    stage = 'findBooking';
     runLog.info({ pnr, lastName }, 'step: findBooking');
     await instance.findBooking({ pnr, lastName });
     runLog.info('step: findBooking — done');
@@ -68,6 +73,7 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
       return { ok: true };
     }
 
+    stage = 'checkIn';
     runLog.info({ seatPreference, isGoingJourney, isReturnJourney }, 'step: checkIn');
     await instance.checkIn({ seatPreference, isGoingJourney, isReturnJourney });
     runLog.info('step: checkIn — done');
@@ -78,6 +84,7 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
       return { ok: true };
     }
 
+    stage = 'downloadBoardingPass';
     runLog.info('step: downloadBoardingPass');
     const outputDir = path.join(process.cwd(), 'data', 'boarding-passes');
     const passFile = await instance.downloadBoardingPass({ outputDir });
@@ -93,9 +100,21 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
       await instance._saveFailureScreenshot(runId).catch(() => {});
       return { ok: true, skipped: true, reason: err.message };
     }
-    runLog.error({ err: err.message, stack: err.stack }, 'run failed');
+    runLog.error({ err: err.message, stack: err.stack, stage }, 'run failed');
     await instance._saveFailureScreenshot(runId).catch(() => {});
     await notifyFailure({ airline, pnr, error: err });
+
+    if (ticketId) {
+      const tags = tagsForError(err, { stage });
+      try {
+        await associateTag(ticketId, tags);
+        runLog.info({ ticketId, tags }, 'Zoho Desk ticket tagged with failure reason');
+      } catch (tagErr) {
+        runLog.warn({ ticketId, tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
+      }
+    } else {
+      runLog.info('no ticketId provided — skipping Zoho Desk tag association');
+    }
     if (keepOpen) {
       runLog.warn('Error hit — browser stays open so you can see what happened. Press Ctrl+C to exit.');
       await new Promise(() => {});
