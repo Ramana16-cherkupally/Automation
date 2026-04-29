@@ -19,10 +19,17 @@ class TraceLogger:
     Logs are flushed to S3 at the end of the request lifecycle.
     """
 
-    def __init__(self, service: str = "resolver-service", environment: str = "dev", invocation_id: Optional[str] = None):
-        self.provisional_trace_id: str = str(uuid.uuid4())
-        self.trace_id: str = self.provisional_trace_id
-        self.trace_id_reused: bool = False
+    def __init__(
+        self,
+        service: str = "resolver-service",
+        environment: str = "dev",
+        invocation_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ):
+        # The trace_id is minted by the ingestion service and propagated through
+        # the SQS payload. We mint a fresh one only as a fallback (e.g. when a
+        # message arrives without a trace_id, which would indicate a bug upstream).
+        self.trace_id: str = trace_id or str(uuid.uuid4())
         self.service: str = service
         self.environment: str = environment
         self.invocation_id: str = invocation_id or str(uuid.uuid4())
@@ -76,11 +83,6 @@ class TraceLogger:
     def warning(self, step: str, message: str, **kwargs: Any) -> None:
         self.log("WARNING", step, message, **kwargs)
 
-    def set_trace_id(self, trace_id: str) -> None:
-        """Swap provisional trace ID with an existing one."""
-        self.trace_id = trace_id
-        self.trace_id_reused = True
-
     def finalize(self, outcome: str, error_summary: Optional[str] = None) -> None:
         self.ended_at = datetime.now(timezone.utc)
         self.outcome = outcome
@@ -93,8 +95,6 @@ class TraceLogger:
         result: dict[str, Any] = {
             "metadata": {
                 "trace_id": self.trace_id,
-                "provisional_trace_id": self.provisional_trace_id,
-                "trace_id_reused": self.trace_id_reused,
                 "service": self.service,
                 "invocation_id": self.invocation_id,
                 "started_at": self.started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -111,6 +111,12 @@ class TraceLogger:
         return result
 
     def s3_key(self) -> str:
-        """Generate the S3 object key for this log file."""
+        """Generate the S3 object key for this log file.
+
+        Format: {env}/logs/{ticket_id|unauthorised-requests}/{trace_id}/{service}/{timestamp}.json
+        Messages without a ticket_id (or that fail validation before one is
+        bound) are bucketed under `unauthorised-requests/`.
+        """
         timestamp = (self.ended_at or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S%f")[:-3] + "Z"
-        return f"{self.environment}/logs/{self.trace_id}/{self.service}/{timestamp}.json"
+        bucket = self.ticket_id or "unauthorised-requests"
+        return f"{self.environment}/logs/{bucket}/{self.trace_id}/{self.service}/{timestamp}.json"
