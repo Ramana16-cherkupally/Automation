@@ -6,6 +6,10 @@ const { notifySuccess, notifyFailure } = require('./services/notifier');
 const { saveBoardingPass } = require('./services/pdf');
 const { retry } = require('./utils/retry');
 const logger = require('./utils/logger');
+const { createRunLogger } = logger;
+const { AlreadyCheckedInError } = require('./airlines/indigo');
+const isAlreadyCheckedInError = err => err instanceof AlreadyCheckedInError || err?.name === 'AlreadyCheckedInError';
+const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs } = require('./utils/startup-cleanup');
 
 function loadAirline(key) {
   const entry = airlinesConfig[key];
@@ -14,45 +18,104 @@ function loadAirline(key) {
   return { Module, config: entry };
 }
 
-async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter }) {
+function makeRunId(airline, pnr) {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  return `${date}_${time}_${airline}_${pnr}`;
+}
+
+async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false }) {
+  const runId = makeRunId(airline, pnr);
+  const runLog = createRunLogger(runId);
+  runLog.info({ runId, airline, pnr, lastName, isGoingJourney, isReturnJourney }, 'run started');
+
   const { Module: AirlineClass, config } = loadAirline(airline);
   let browser;
   let preMadePage = null;
+
+  // Kill stale Chrome processes + clean lighthouse temp dirs before every launch.
+  // Prevents zombie Chrome accumulation when running 100s of bookings in sequence.
+  cleanupStaleChromeProcesses(runLog);
+  cleanupLighthouseTempDirs(runLog);
+
+  runLog.info({ useRealBrowser: !!AirlineClass.useRealBrowser }, 'launching browser');
   if (AirlineClass.useRealBrowser) {
-    logger.info(`${airline}: using puppeteer-real-browser (Akamai-grade evasion)`);
+    runLog.info('using puppeteer-real-browser (Akamai-grade evasion)');
     const real = await launchRealBrowser();
     browser = real.browser;
     preMadePage = real.page;
   } else {
     browser = await launchBrowser({ headless: process.env.HEADLESS === 'true' });
   }
+  runLog.info('browser launched');
 
-  const instance = new AirlineClass({ browser, page: preMadePage, logger, config });
-  const keepOpen = stopAfter === 'findBooking';
+  const instance = new AirlineClass({ browser, page: preMadePage, logger: runLog, config });
+  const keepOpen = stopAfter === 'findBooking' || stopAfter === 'checkIn';
   try {
-    await retry(() => instance.openSite(), { attempts: 2 });
+    runLog.info('step: openSite');
+    await retry(() => instance.openSite(), { attempts: 3 });
+    runLog.info('step: openSite — done');
+
+    runLog.info({ pnr, lastName }, 'step: findBooking');
     await instance.findBooking({ pnr, lastName });
-    if (keepOpen) {
-      logger.info('stopAfter=findBooking — browser stays open for inspection. Press Ctrl+C to exit.');
+    runLog.info('step: findBooking — done');
+
+    if (stopAfter === 'findBooking') {
+      runLog.info('stopAfter=findBooking — browser stays open for inspection. Press Ctrl+C to exit.');
       await new Promise(() => {});
       return { ok: true };
     }
-    await instance.checkIn({ seatPreference });
+
+    runLog.info({ seatPreference, isGoingJourney, isReturnJourney }, 'step: checkIn');
+    await instance.checkIn({ seatPreference, isGoingJourney, isReturnJourney });
+    runLog.info('step: checkIn — done');
+
+    if (stopAfter === 'checkIn') {
+      runLog.info('stopAfter=checkIn — browser stays open for inspection. Press Ctrl+C to exit.');
+      await new Promise(() => {});
+      return { ok: true };
+    }
+
+    runLog.info('step: downloadBoardingPass');
     const outputDir = path.join(process.cwd(), 'data', 'boarding-passes');
     const passFile = await instance.downloadBoardingPass({ outputDir });
+    runLog.info({ passFile }, 'step: downloadBoardingPass — done');
+
     await notifySuccess({ airline, pnr, passFile });
+    runLog.info({ runId, passFile }, 'run completed successfully');
     return { ok: true, passFile };
   } catch (err) {
+    if (isAlreadyCheckedInError(err)) {
+      runLog.warn({ reason: err.message }, 'run ended early: check-in already done or web check-in closed — closing browser');
+      return { ok: true, skipped: true, reason: err.message };
+    }
+    runLog.error({ err: err.message, stack: err.stack }, 'run failed');
+    await instance._saveFailureScreenshot(runId).catch(() => {});
     await notifyFailure({ airline, pnr, error: err });
     if (keepOpen) {
-      logger.warn('Error hit — browser stays open so you can see what happened. Press Ctrl+C to exit.');
+      runLog.warn('Error hit — browser stays open so you can see what happened. Press Ctrl+C to exit.');
       await new Promise(() => {});
     }
     return { ok: false, error: err };
   } finally {
     if (!keepOpen) {
-      await instance.close();
-      await browser.close();
+      runLog.info('closing browser');
+      await instance.close().catch(err => {
+        if (err?.code === 'EPERM') runLog.warn({ err: err.message }, 'instance.close() EPERM (non-fatal)');
+        else throw err;
+      });
+      // Small delay lets Chrome release temp file handles on Windows before chrome-launcher destroyTmp runs
+      await new Promise(r => setTimeout(r, 400));
+      await browser.close().catch(err => {
+        if (err?.code === 'EPERM' || (err?.message && err.message.includes('EPERM'))) {
+          runLog.warn({ err: err.message }, 'browser.close() EPERM (non-fatal Windows cleanup)');
+        } else {
+          throw err;
+        }
+      });
+      runLog.info({ runId }, 'session ended');
     }
   }
 }
