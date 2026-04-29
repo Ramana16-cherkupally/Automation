@@ -6,6 +6,8 @@ const { notifySuccess, notifyFailure } = require('./services/notifier');
 const { saveBoardingPass } = require('./services/pdf');
 const { associateTag } = require('./services/zoho-desk');
 const { tagsForError } = require('./services/error-tags');
+const { associateTag } = require('./services/zoho-desk');
+const { tagsForError } = require('./services/error-tags');
 const { retry } = require('./utils/retry');
 const logger = require('./utils/logger');
 const { createRunLogger } = logger;
@@ -35,8 +37,11 @@ function makeRunId(airline, pnr) {
 }
 
 async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, ticketId }) {
+async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, ticketId }) {
   const runId = makeRunId(airline, pnr);
   const runLog = createRunLogger(runId);
+  runLog.info({ runId, airline, pnr, lastName, isGoingJourney, isReturnJourney, ticketId }, 'run started');
+  let stage = 'init';
   runLog.info({ runId, airline, pnr, lastName, isGoingJourney, isReturnJourney, ticketId }, 'run started');
   let stage = 'init';
 
@@ -64,10 +69,12 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
   const keepOpen = stopAfter === 'findBooking' || stopAfter === 'checkIn';
   try {
     stage = 'openSite';
+    stage = 'openSite';
     runLog.info('step: openSite');
     await retry(() => instance.openSite(), { attempts: 3 });
     runLog.info('step: openSite — done');
 
+    stage = 'findBooking';
     stage = 'findBooking';
     runLog.info({ pnr, lastName }, 'step: findBooking');
     await instance.findBooking({ pnr, lastName });
@@ -80,6 +87,7 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
     }
 
     stage = 'checkIn';
+    stage = 'checkIn';
     runLog.info({ seatPreference, isGoingJourney, isReturnJourney }, 'step: checkIn');
     await instance.checkIn({ seatPreference, isGoingJourney, isReturnJourney });
     runLog.info('step: checkIn — done');
@@ -90,6 +98,7 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
       return { ok: true };
     }
 
+    stage = 'downloadBoardingPass';
     stage = 'downloadBoardingPass';
     runLog.info('step: downloadBoardingPass');
     const outputDir = path.join(__dirname, '..', 'data', 'boarding-passes');
@@ -106,35 +115,17 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
       await instance._saveFailureScreenshot(runId).catch(() => {});
       return { ok: true, skipped: true, reason: err.message };
     }
-
-    // 🔴 CHECK IF INVALID CREDENTIALS (don't retry, tag immediately)
-    if (isInvalidCredentialsError(err)) {
-      runLog.error({ err: err.message, stage }, 'INVALID CREDENTIALS DETECTED - not retrying, tagging immediately');
-      await instance._saveFailureScreenshot(runId).catch(() => {});
-      const errorInfo = tagsForError(err, { stage, airline });
-
-      if (ticketId) {
-        try {
-          await associateTag(ticketId, errorInfo.tags);
-          runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, 'Zoho Desk ticket tagged immediately (invalid credentials)');
-        } catch (tagErr) {
-          runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
-        }
-      }
-      return { ok: false, error: err, reason: errorInfo.reason };
-    }
-
     runLog.error({ err: err.message, stack: err.stack, stage }, 'run failed');
     await instance._saveFailureScreenshot(runId).catch(() => {});
     await notifyFailure({ airline, pnr, error: err });
 
     if (ticketId) {
-      const errorInfo = tagsForError(err, { stage, isAfterRetry: true, airline });
+      const tags = tagsForError(err, { stage });
       try {
-        await associateTag(ticketId, errorInfo.tags);
-        runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason, retryCount, maxRetries }, 'Zoho Desk ticket tagged (after retry attempts exhausted)');
+        await associateTag(ticketId, tags);
+        runLog.info({ ticketId, tags }, 'Zoho Desk ticket tagged with failure reason');
       } catch (tagErr) {
-        runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
+        runLog.warn({ ticketId, tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
       }
     } else {
       runLog.info('no ticketId provided — skipping Zoho Desk tag association');

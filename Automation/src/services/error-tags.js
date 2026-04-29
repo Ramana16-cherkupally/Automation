@@ -1,163 +1,31 @@
-// Error categorization and tagging for Zoho Desk integration
-// Tags are sent to Zoho to categorize failures and help support team
+const UMBRELLA = 'boarding-pass-download-failed';
 
-const ERROR_CATEGORIES = {
-  // Invalid credentials - customer's fault, don't retry, tag immediately
-  invalid_credentials: {
-    tags: ['invalid_pnr_and_lastname', 'invalid-credentials'],
-    reason: 'Invalid booking details provided (wrong PNR, email, or last name)',
-    actionItems: [
-      'Verify PNR number matches the booking confirmation',
-      'Verify email address matches the booking email',
-      'Confirm last name spelling matches exactly',
-      'Check for extra spaces or special characters'
-    ]
-  },
-
-  // Web check-in window errors - expected, no retry needed
-  web_checkin_closed: {
-    tags: ['web_checkin_closed', 'check-in-unavailable'],
-    reason: 'Web check-in window is closed for this booking',
-    actionItems: [
-      'Web check-in available 48 hours to 1 hour before departure',
-      'Check S3 bucket for previously downloaded boarding passes',
-      'Contact airline if check-in outside window'
-    ]
-  },
-
-  already_checked_in: {
-    tags: ['already_checked_in', 'boarding-pass-ready'],
-    reason: 'Passenger already checked in - boarding pass available',
-    actionItems: [
-      'No action needed - boarding pass already generated',
-      'Download from airline website or existing file'
-    ]
-  },
-
-  // UI/Download errors - retryable, tag after retry fails
-  ui_blank_failed_automation: {
-    tags: ['ui_blank_failed_automation', 'system-error'],
-    reason: 'Page content became blank during automation (after retry attempts)',
-    actionItems: [
-      'This is a transient automation issue (retried 2 times)',
-      'Try manual check-in on airline website',
-      'If issue persists, contact support'
-    ]
-  },
-
-  download_button_not_found_failed_automation: {
-    tags: ['download_button_not_found_failed_automation', 'download-failed'],
-    reason: 'Download/View Boarding Pass button not found (after retry attempts)',
-    actionItems: [
-      'Button may have moved or page layout changed',
-      'Try manual check-in on airline website',
-      'Check if booking is eligible for web check-in'
-    ]
-  },
-
-  boarding_pass_button_not_available_failed_automation: {
-    tags: ['boarding_pass_button_not_available_failed_automation', 'button-not-found'],
-    reason: 'View Boarding Pass button not available (after retry attempts)',
-    actionItems: [
-      'Check S3 bucket for previously downloaded boarding passes',
-      'Web check-in may be closed - verify availability window',
-      'Contact airline if unsure'
-    ]
-  },
-
-  // Network/timeout errors - retryable, tag after retry fails
-  network_error_failed_automation: {
-    tags: ['network_error_failed_automation', 'connectivity-issue'],
-    reason: 'Network timeout or connection error (after retry attempts)',
-    actionItems: [
-      'Temporary network connectivity issue (retried 2 times)',
-      'Try again after a few minutes',
-      'If persists, check internet connection and try manual check-in'
-    ]
-  },
-
-  // Check-in process errors - retryable, tag after retry fails
-  checkin_failed_automation: {
-    tags: ['checkin_failed_automation', 'process-error'],
-    reason: 'Check-in process failed (after retry attempts)',
-    actionItems: [
-      'Verify booking details are correct',
-      'Check if booking eligible for web check-in',
-      'Try manual check-in on airline website',
-      'Contact airline support if issue continues'
-    ]
-  },
-
-  // Generic automation error
-  automation_error: {
-    tags: ['automation_error', 'system-failure'],
-    reason: 'Unexpected error during automation',
-    actionItems: [
-      'Check automation logs for details',
-      'Try manual check-in on airline website',
-      'Contact support with error details'
-    ]
-  }
-};
-
-function tagsForError(err, { stage, isAfterRetry = false, airline = '' } = {}) {
+function tagsForError(err, { stage } = {}) {
   const msg = (err?.message || '').toLowerCase();
-  const airlineSuffix = airline ? `_${airline.toLowerCase()}` : '';
 
-  // Priority 1: Invalid credentials (customer's fault - tag immediately, no retry)
-  if (/error in fetching pnr|pnr.*not found|invalid.*pnr|pnr.*invalid|credentials.*rejected|credentials.*wrong|credentials.*invalid|form submission rejected|form error|invalid.*details|invalid.*booking|email.*not match|last name.*not match|details entered by you are incorrect|details.*incorrect|verify your booking|incorrect.*details|wrong.*pnr|wrong.*booking/.test(msg)) {
-    const category = ERROR_CATEGORIES['invalid_credentials'];
-    return {
-      ...category,
-      tags: category.tags.map(t => t + airlineSuffix)
-    };
+  if (/error in fetching pnr|pnr.*not found/.test(msg)) {
+    return [UMBRELLA, 'pnr-not-found'];
+  }
+  if (/credentials rejected|form submission rejected|form error/.test(msg)) {
+    return [UMBRELLA, 'booking-details-mismatch'];
+  }
+  if (/error popup detected/.test(msg)) {
+    return [UMBRELLA, 'airline-website-error'];
+  }
+  if (/download button not found|download boarding pass button not found/.test(msg)) {
+    return [UMBRELLA, 'download-button-missing'];
+  }
+  if (stage === 'downloadBoardingPass' || /downloadboardingpass/i.test(msg)) {
+    return [UMBRELLA];
+  }
+  if (stage === 'checkIn' || /\bcheckin\b/.test(msg)) {
+    return [UMBRELLA, 'check-in-failed'];
+  }
+  if (stage === 'findBooking' || /findbooking|could not locate/.test(msg)) {
+    return [UMBRELLA, 'booking-lookup-failed'];
   }
 
-  // Priority 2: Check-in status (expected conditions, no retry needed)
-  if (/web check-in.*closed|check-in.*closed|checkin.*closed/.test(msg)) {
-    const category = ERROR_CATEGORIES['web_checkin_closed'];
-    return {
-      ...category,
-      tags: category.tags.map(t => t + airlineSuffix)
-    };
-  }
-  if (/already.*checked.?in|check.?in already done|boarding pass.*already/.test(msg)) {
-    const category = ERROR_CATEGORIES['already_checked_in'];
-    return {
-      ...category,
-      tags: category.tags.map(t => t + airlineSuffix)
-    };
-  }
-
-  // Priority 3: After retry exhausted - categorize by error type with _failed_automation suffix
-  if (isAfterRetry) {
-    let category;
-    if (/page state is all-false|blank|empty|no content|ui.*blank/.test(msg)) {
-      category = ERROR_CATEGORIES['ui_blank_failed_automation'];
-    } else if (/download button not found|download boarding pass button not found/.test(msg)) {
-      category = ERROR_CATEGORIES['download_button_not_found_failed_automation'];
-    } else if (/view boarding pass.*not found|view boarding pass button not found/.test(msg)) {
-      category = ERROR_CATEGORIES['boarding_pass_button_not_available_failed_automation'];
-    } else if (/timeout|connection|network|econnrefused/.test(msg)) {
-      category = ERROR_CATEGORIES['network_error_failed_automation'];
-    } else if (stage === 'checkIn' || /\bcheckin\b/.test(msg)) {
-      category = ERROR_CATEGORIES['checkin_failed_automation'];
-    }
-
-    if (category) {
-      return {
-        ...category,
-        tags: category.tags.map(t => t + airlineSuffix)
-      };
-    }
-  }
-
-  // Default error
-  const category = ERROR_CATEGORIES['automation_error'];
-  return {
-    ...category,
-    tags: category.tags.map(t => t + airlineSuffix)
-  };
+  return [UMBRELLA, 'automation-error'];
 }
 
-module.exports = { tagsForError, ERROR_CATEGORIES };
+module.exports = { tagsForError };

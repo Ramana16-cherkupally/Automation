@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -c src/orchestrator.js)",
+      "Bash(node -c src/services/zoho-desk.js)",
+      "Bash(node -c src/services/error-tags.js)",
+      "Bash(node -c scripts/checkin.js)"
+    ]
+  }
+}
