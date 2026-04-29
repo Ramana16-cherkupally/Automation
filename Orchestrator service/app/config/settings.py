@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     sqs_wait_time_seconds: int = 20     # long-poll window, 0..20
     sqs_visibility_timeout: int = 60    # seconds
 
+    # AWS Bedrock — LLM inference for the orchestration pipeline
+    bedrock_region: str = "ap-south-1"
+    bedrock_model_id: str = "global.amazon.nova-2-lite-v1:0"
+    bedrock_max_tokens: int = 1024
+    bedrock_temperature: float = 0.0
+    bedrock_top_p: float = 0.9
+
     # Zoho Desk OAuth client credentials (used to post replies back to Zoho)
     zoho_desk_client_id: Optional[str] = None
     zoho_desk_client_secret: Optional[str] = None
