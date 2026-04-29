@@ -1,0 +1,25 @@
+{
+  "event_type": "Ticket_Thread_Add",
+  "ticket_id": "255848000000483002",
+  "trace_id": "2b3992ed-e5ce-4fa6-9052-2ba7cbff1e7d",
+  "payload": {
+    "event_type": "Ticket_Thread_Add",
+    "trace_id": "2b3992ed-e5ce-4fa6-9052-2ba7cbff1e7d",
+    "ticket_id": "255848000000483002",
+    "channel": "EMAIL",
+    "cc": [],
+    "author": {
+      "email": "pendyalasharath321@gmail.com",
+      "name": "P Sharath Chandra",
+      "type": "END_USER"
+    },
+    "message": {
+      "content": "Book return ticket Hyderabad to Chennai on 13/04 flight 6E6174",
+      "summary": "..."
+    },
+    "thread": {
+      "thread_id": "255848000000485108",
+      "direction": "in"
+    }
+  }
+}

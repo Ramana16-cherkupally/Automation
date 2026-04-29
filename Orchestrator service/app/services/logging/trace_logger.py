@@ -19,8 +19,17 @@ class TraceLogger:
     Logs are flushed to S3 at the end of the request lifecycle.
     """
 
-    def __init__(self, service: str = "orchestrator-service", environment: str = "dev", invocation_id: Optional[str] = None):
-        self.trace_id: str = str(uuid.uuid4())
+    def __init__(
+        self,
+        service: str = "orchestrator-service",
+        environment: str = "dev",
+        invocation_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ):
+        # The trace_id is minted by the ingestion service and propagated through
+        # the SQS envelopes. We mint a fresh one only as a fallback (e.g. when a
+        # message arrives without a trace_id, which would indicate a bug upstream).
+        self.trace_id: str = trace_id or str(uuid.uuid4())
         self.service: str = service
         self.environment: str = environment
         self.invocation_id: str = invocation_id or str(uuid.uuid4())

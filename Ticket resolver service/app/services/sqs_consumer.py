@@ -37,8 +37,9 @@ async def process_message(body: str) -> None:
     """Process a single ticket-event message body pushed by the ingestion service.
 
     Lifecycle:
-      1. Create a TraceLogger with a provisional trace_id.
-      2. Parse the payload; swap the provisional trace_id for the one minted by the ingestion service.
+      1. Parse the payload and adopt the trace_id minted by the ingestion service
+         so all three services log under the same trace_id.
+      2. Create a TraceLogger keyed off that trace_id.
       3. Print the message.
       4. Flush the trace to S3.
       5. Return to the caller (poller/Lambda), which continues.
@@ -46,26 +47,43 @@ async def process_message(body: str) -> None:
     Raises on failure so the caller can leave the message on the queue (local poller)
     or report a partial batch failure (Lambda handler).
     """
-    # 1. Create a TraceLogger with a provisional trace_id
-    tl = TraceLogger(service="resolver-service", environment=settings.environment)
+    # 1. Parse the payload first so the TraceLogger can adopt the upstream trace_id
+    try:
+        payload: Dict[str, Any] = json.loads(body)
+    except Exception:
+        # Unparseable payload — log under a fresh trace and re-raise
+        tl = TraceLogger(service="resolver-service", environment=settings.environment)
+        tl.error(
+            step="PROCESS_MESSAGE",
+            message="Failed to JSON-decode SQS message body",
+            data={"body_preview": body[:500]},
+        )
+        tl.finalize(outcome="PARSE_FAILURE", error_summary="invalid JSON")
+        try:
+            await flush_logs_to_s3(tl)
+        except Exception:
+            logger.exception("Failed to flush trace logs to S3")
+        raise
+
+    event_type = payload.get("event_type")
+    ticket_id = payload.get("ticket_id")
+    trace_id = payload.get("trace_id")
+
+    # 2. Create a TraceLogger that reuses the ingestion-minted trace_id
+    tl = TraceLogger(
+        service="resolver-service",
+        environment=settings.environment,
+        trace_id=trace_id,
+    )
+    tl.ticket_id = ticket_id or None
 
     try:
-        # 2. Parse the payload and adopt the inbound trace_id
-        payload: Dict[str, Any] = json.loads(body)
-        event_type = payload.get("event_type")
-        ticket_id = payload.get("ticket_id")
-        trace_id = payload.get("trace_id")
-
-        if trace_id:
-            tl.set_trace_id(trace_id)
-        tl.ticket_id = ticket_id or None
-
         # 3. Print the message
         logger.info(
             "SQS message received: event_type=%s ticket_id=%s trace_id=%s\n%s",
             event_type,
             ticket_id,
-            trace_id,
+            tl.trace_id,
             json.dumps(payload, indent=2, ensure_ascii=False),
         )
         tl.info(
@@ -74,7 +92,7 @@ async def process_message(body: str) -> None:
             data={
                 "event_type": event_type,
                 "ticket_id": ticket_id,
-                "trace_id": trace_id,
+                "trace_id": tl.trace_id,
                 "payload": payload,
             },
         )
@@ -96,7 +114,7 @@ async def process_message(body: str) -> None:
         envelope: Dict[str, Any] = {
             "event_type": event_type,
             "ticket_id": ticket_id,
-            "trace_id": trace_id,
+            "trace_id": tl.trace_id,
             "payload": payload,
         }
         resp = await send_message(inbox_url, json.dumps(envelope, ensure_ascii=False))

@@ -38,32 +38,49 @@ async def process_message(body: str) -> None:
     on each validated message forwarded by the resolver service.
 
     Lifecycle:
-      1. Create a TraceLogger that mints its own trace_id (each request is its
-         own trace; upstream trace_id is recorded as `inbox_trace_id` for
-         cross-service correlation only).
-      2. Parse the envelope.
+      1. Parse the envelope and adopt the trace_id minted by the ingestion
+         service so all three services log under the same trace_id.
+      2. Create a TraceLogger keyed off that trace_id.
       3. Run the pipeline (TODO).
       4. Flush the trace to S3.
 
     Raises on failure so the caller (Lambda handler / local poller) can leave
     the message on the queue or report a partial batch failure.
     """
-    tl = TraceLogger(service="orchestrator-service", environment=settings.environment)
-
     try:
         envelope: Dict[str, Any] = json.loads(body)
-        event_type = envelope.get("event_type")
-        ticket_id = envelope.get("ticket_id")
-        inbox_trace_id = envelope.get("trace_id")
-        payload = envelope.get("payload", {})
+    except Exception:
+        # Unparseable envelope — log under a fresh trace and re-raise
+        tl = TraceLogger(service="orchestrator-service", environment=settings.environment)
+        tl.error(
+            step="PROCESS_MESSAGE",
+            message="Failed to JSON-decode inbox message body",
+            data={"body_preview": body[:500]},
+        )
+        tl.finalize(outcome="PARSE_FAILURE", error_summary="invalid JSON")
+        try:
+            await flush_logs_to_s3(tl)
+        except Exception:
+            logger.exception("Failed to flush trace logs to S3")
+        raise
 
-        tl.ticket_id = ticket_id or None
+    event_type = envelope.get("event_type")
+    ticket_id = envelope.get("ticket_id")
+    trace_id = envelope.get("trace_id")
+    payload = envelope.get("payload", {})
 
+    tl = TraceLogger(
+        service="orchestrator-service",
+        environment=settings.environment,
+        trace_id=trace_id,
+    )
+    tl.ticket_id = ticket_id or None
+
+    try:
         logger.info(
-            "Inbox message received: event_type=%s ticket_id=%s inbox_trace_id=%s trace_id=%s\n%s",
+            "Inbox message received: event_type=%s ticket_id=%s trace_id=%s\n%s",
             event_type,
             ticket_id,
-            inbox_trace_id,
             tl.trace_id,
             json.dumps(envelope, indent=2, ensure_ascii=False),
         )
@@ -73,7 +90,7 @@ async def process_message(body: str) -> None:
             data={
                 "event_type": event_type,
                 "ticket_id": ticket_id,
-                "inbox_trace_id": inbox_trace_id,
+                "trace_id": tl.trace_id,
                 "payload": payload,
             },
         )
