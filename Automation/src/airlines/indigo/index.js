@@ -79,8 +79,9 @@ class IndigoAirline extends BaseAirline {
     } catch (e) {
       this.logger.warn({ err: e.message }, 'ad-blocking: @cliqz engine failed — using Network.setBlockedURLs fallback');
     }
+    let client = null;
     try {
-      const client = await page.createCDPSession();
+      client = await page.createCDPSession();
       await client.send('Network.enable');
       await client.send('Network.setBlockedURLs', {
         urls: [
@@ -96,6 +97,8 @@ class IndigoAirline extends BaseAirline {
       this.logger.info('ad-blocking: Network.setBlockedURLs fallback active');
     } catch (e2) {
       this.logger.warn({ err: e2.message }, 'ad-blocking: setup failed (non-fatal)');
+    } finally {
+      if (client) await client.detach().catch(() => {});
     }
   }
 
@@ -168,37 +171,87 @@ class IndigoAirline extends BaseAirline {
     })).catch(() => ({}));
   }
 
-  // Detect and capture error popup messages (session expired, something went wrong, etc)
+  // Capture form-level error messages (validation errors, invalid credentials, etc)
+  async _captureFormErrors(page) {
+    try {
+      const errorText = await page.evaluate(() => {
+        const isVisible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+
+        // Look for common error message selectors
+        const errorSelectors = [
+          '.error-message', '.error-text', '.validation-error', '.form-error',
+          '.alert-danger', '.alert-error', '[role="alert"]',
+          '[class*="error-message"]', '[class*="error-text"]', '[class*="validation"]',
+          'span[style*="color:red"]', 'p[style*="color:red"]',
+        ];
+
+        for (const sel of errorSelectors) {
+          const els = Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el));
+          for (const el of els) {
+            const text = (el.innerText || el.textContent || '').trim();
+            if (text.length > 5) return text.slice(0, 300);
+          }
+        }
+
+        return null;
+      });
+
+      return errorText;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Detect and capture error popup messages (session expired, something went wrong, invalid credentials, etc)
   async _detectErrorPopup(page) {
     try {
       const errorInfo = await page.evaluate(() => {
         const isVisible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
 
-        // Look for modal/dialog/popup error messages
+        // 1. Look for modal/dialog/popup error messages
         const popups = Array.from(document.querySelectorAll(
-          '[role="dialog"], [role="alertdialog"], .modal, .popup, [class*="modal"], [class*="popup"], [class*="dialog"]'
+          '[role="dialog"], [role="alertdialog"], [role="alert"], ' +
+          '.modal, .popup, .toast, .alert, .error, .message, ' +
+          '[class*="modal"], [class*="popup"], [class*="dialog"], [class*="alert"], ' +
+          '[class*="toast"], [class*="error"], [class*="message"], [class*="overlay"]'
         )).filter(el => isVisible(el));
 
-        if (popups.length === 0) return null;
+        // 2. Also look for error text/messages in common locations
+        const errorTexts = Array.from(document.querySelectorAll(
+          '.error-message, .error-text, .validation-error, .alert-danger, ' +
+          '[class*="error-message"], [class*="error-text"], [class*="validation"], ' +
+          '[class*="invalid"], span[style*="color:red"], span[style*="color: red"]'
+        )).filter(el => isVisible(el) && (el.innerText || '').trim().length > 0);
 
-        const errorMessages = popups
-          .map(popup => ({
-            text: (popup.innerText || '').trim().slice(0, 300),
-            classes: popup.className,
-            role: popup.getAttribute('role'),
-          }))
-          .filter(m => m.text.length > 0);
+        const allElements = [...popups, ...errorTexts];
+        if (allElements.length === 0) return null;
+
+        // Extract error message from all elements
+        const errorMessages = allElements
+          .map(el => {
+            const innerText = (el.innerText || '').trim();
+            const textContent = (el.textContent || '').trim();
+            const message = innerText || textContent;
+            return {
+              text: message.slice(0, 500),  // capture more content
+              classes: el.className,
+              role: el.getAttribute('role'),
+              tag: el.tagName,
+              type: popups.includes(el) ? 'popup' : 'inline-error',
+            };
+          })
+          .filter(m => m.text.length > 10);  // filter out very short messages
 
         return errorMessages.length > 0 ? errorMessages[0] : null;
       });
 
       if (errorInfo) {
-        this.logger.warn({ errorInfo }, 'findBooking: error popup detected');
-        return true;
+        this.logger.error({ errorInfo }, 'findBooking: ERROR MESSAGE DETECTED — capturing details');
+        return errorInfo;  // return the error info, not just true/false
       }
-      return false;
+      return null;
     } catch (e) {
-      return false;
+      return null;
     }
   }
 
@@ -290,15 +343,35 @@ class IndigoAirline extends BaseAirline {
           'Check-in submit button'
         );
 
-        await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 60000 }).catch(() => {
-          this.logger.warn('No full navigation after submit — likely an SPA update, continuing.');
-        });
-        await randomDelay(2500, 4500);
+        // Don't wait full 60s for navigation — check for error popups immediately (every 1s for first 10s)
+        // This allows us to detect and retry quickly instead of waiting for timeout
+        let navigationComplete = false;
+        let errorDetected = false;
+        const navigationStartTime = Date.now();
+        const maxWaitMs = 10000; // Only wait max 10s instead of 60s for early error detection
 
-        // Check for error popups (session expired, something went wrong, etc)
-        const hasErrorPopup = await this._detectErrorPopup(page);
-        if (hasErrorPopup) {
-          throw new Error('IndiGo: error popup detected after form submission (session expired or network error)');
+        while (Date.now() - navigationStartTime < maxWaitMs && !navigationComplete && !errorDetected) {
+          await randomDelay(1000, 1000); // Check every 1s
+
+          // Check for error popups immediately — don't wait for full navigation
+          const errorPopup = await this._detectErrorPopup(page);
+          if (errorPopup) {
+            this.logger.error({ popup: errorPopup }, 'findBooking: ERROR POPUP DETECTED EARLY — retrying immediately');
+            errorDetected = true;
+            throw new Error(`IndiGo: error popup detected — ${errorPopup.text.slice(0, 200)}`);
+          }
+
+          // Check if URL changed (navigation happened)
+          const currentUrl = page.url();
+          if (!currentUrl.includes('web-check-in.html')) {
+            navigationComplete = true;
+            this.logger.info({ url: currentUrl }, 'findBooking: navigation detected');
+          }
+        }
+
+        if (!navigationComplete && !errorDetected) {
+          this.logger.warn('No full navigation after submit (waited 10s) — likely an SPA update, continuing.');
+          await randomDelay(1500, 2500);
         }
 
         const postSubmit = await this._capturePageSnapshot(page);
@@ -308,6 +381,29 @@ class IndigoAirline extends BaseAirline {
           throw new Error(`IndiGo: "Error in fetching PNR details" — PNR ${pnr} not found with provided credentials`);
         }
         if (postSubmit.url && postSubmit.url.includes('web-check-in.html')) {
+          // Page stayed on form — check for error messages on form
+          const formError = await this._captureFormErrors(page);
+
+          // Also capture any visible error/alert elements for better diagnostics
+          const pageErrors = await page.evaluate(() => {
+            const errorEls = Array.from(document.querySelectorAll(
+              '[role="alert"], [class*="error"], [class*="alert"], [class*="toast"], [class*="message"]'
+            ));
+            return errorEls
+              .filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && (el.innerText || '').trim().length > 0;
+              })
+              .map(el => ({ text: (el.innerText || '').trim().slice(0, 200), tag: el.tagName, cls: el.className }))
+              .slice(0, 5);
+          }).catch(() => []);
+
+          if (formError || pageErrors.length > 0) {
+            this.logger.error({ formError, pageErrors }, 'findBooking: error message(s) captured');
+            const errorMsg = formError || (pageErrors[0]?.text || 'Unknown error');
+            throw new Error(`IndiGo: form error — ${errorMsg.slice(0, 200)}`);
+          }
+
           throw new Error(`IndiGo: page stayed on form after submit — PNR ${pnr} credentials rejected or check-in window not open`);
         }
 
@@ -329,13 +425,22 @@ class IndigoAirline extends BaseAirline {
           throw err;
         }
 
-        const delayTime = 3000 + attempt * 2000; // Increase delay on each retry
+        // Capture error screenshot for critical errors (popup, form error, session expired)
+        if (isErrorPopup || isSessionExpired) {
+          const errorScreenshotType = isErrorPopup ? 'popup' : 'session-expired';
+          await this._captureErrorScreenshot(this._currentRunId, `findBooking-${errorScreenshotType}-attempt${attempt}`).catch(() => {});
+        }
+
+        // Error popup detected early — retry immediately with minimal delay
+        // Form submission failed — wait slightly longer before retry
+        let delayTime = isErrorPopup ? 1000 : 3000 + attempt * 2000;
+
         this.logger.warn({
           attempt,
           nextRetryIn: delayTime,
-          reason: isErrorPopup ? 'error popup detected' : isSessionExpired ? 'session timeout' : 'form submission failed',
-        }, 'findBooking: retrying after delay');
-        await randomDelay(delayTime, delayTime + 2000);
+          reason: isErrorPopup ? 'error popup — retrying immediately' : isSessionExpired ? 'session timeout' : 'form submission failed',
+        }, 'findBooking: retrying');
+        await randomDelay(delayTime, delayTime + 1000);
       }
     }
   }
@@ -913,6 +1018,9 @@ class IndigoAirline extends BaseAirline {
     // Retry by going back to the check-in form and re-entering details
     this._checkinRetryCount = (this._checkinRetryCount || 0) + 1;
     if (this._lastPnr && this._checkinRetryCount <= 2) {
+      // Capture error state before retrying
+      await this._captureErrorScreenshot(this._currentRunId, `checkIn-vbp-not-found-attempt${this._checkinRetryCount}`).catch(() => {});
+
       this.logger.warn({ attempt: this._checkinRetryCount, maxAttempts: 3 }, 'checkIn: RETRY — navigating back to check-in form');
       try {
         await page.goto('https://www.goindigo.in/web-check-in.html', {
@@ -934,6 +1042,8 @@ class IndigoAirline extends BaseAirline {
     }
 
     const errorMsg = `checkIn: View Boarding Pass not found after ${this._checkinRetryCount} retries (max 3 attempts)`;
+    // Capture final error state before throwing
+    await this._captureErrorScreenshot(this._currentRunId, 'checkIn-vbp-final-fail').catch(() => {});
     this.logger.error({ retryCount: this._checkinRetryCount, maxAttempts: 3 }, errorMsg);
     throw new Error(errorMsg);
   }
@@ -942,6 +1052,7 @@ class IndigoAirline extends BaseAirline {
     const page = this.page;
     const fs = require('fs');
     const path = require('path');
+    let client = null;
 
     // Validate inputs
     if (!page) {
@@ -1015,600 +1126,955 @@ class IndigoAirline extends BaseAirline {
       }
     }
 
-    const client = await page.createCDPSession();
-    await client.send('Browser.setDownloadBehavior', {
-      behavior: 'allow',
-      downloadPath: outputDir,
-      eventsEnabled: true,
-    }).catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass: CDP setDownloadBehavior failed (non-fatal)'));
-    this.logger.info({ outputDir }, 'downloadBoardingPass: download behavior configured');
+    try {
+      client = await page.createCDPSession();
+      await client.send('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath: outputDir,
+        eventsEnabled: true,
+      }).catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass: CDP setDownloadBehavior failed (non-fatal)'));
+      this.logger.info({ outputDir }, 'downloadBoardingPass: download behavior configured');
 
-    // Cancel the cab-booking auto-redirect IndiGo fires after check-in
-    this.logger.info('downloadBoardingPass: checking for cab-redirect banner');
-    const cabCancelSelectors = [
-      'a::-p-text(CANCEL)',
-      'button::-p-text(CANCEL)',
-      '[class*="cab"] a',
-      '[class*="cab"] button',
-      'a::-p-text(Cancel)',
-      'button::-p-text(Cancel)',
-    ];
-    let cabCancelled = false;
-    for (const sel of cabCancelSelectors) {
-      const el = await page.$(sel).catch(() => null);
-      if (el) {
-        this.logger.info({ selector: sel }, 'downloadBoardingPass: cab-redirect banner found — clicking CANCEL');
-        await el.click().catch(() => {});
-        cabCancelled = true;
-        break;
-      }
-    }
-    if (!cabCancelled) {
-      this.logger.info('downloadBoardingPass: no cab-redirect banner (already dismissed or not present)');
-    }
-    await randomDelay(500, 1000);
-
-    const urlAfterCabCheck = page.url();
-    this.logger.info({ url: urlAfterCabCheck }, 'downloadBoardingPass: page URL after cab-redirect check');
-
-    // Network monitoring — IndiGo domains only
-    const INDIGO_DOMAINS = ['goindigo.in', 'app-prod-skyplus6e.goindigo.in'];
-    const SKIP_PREFIXES = ['data:', 'blob:'];
-    const tracked = new Map();
-    let pdfResponse = null;
-
-    await client.send('Network.enable').catch(() => {});
-
-    client.on('Network.requestWillBeSent', (ev) => {
-      if (SKIP_PREFIXES.some(p => ev.request.url.startsWith(p))) return;
-      if (!INDIGO_DOMAINS.some(d => ev.request.url.includes(d))) return;
-      tracked.set(ev.requestId, ev.request.url);
-    });
-
-    client.on('Network.responseReceived', (ev) => {
-      if (!tracked.has(ev.requestId)) return;
-      const isPdf = (ev.response.mimeType || '').includes('pdf') ||
-                    (ev.response.headers['content-type'] || '').includes('pdf');
-      if (isPdf) {
-        pdfResponse = { requestId: ev.requestId, url: ev.response.url };
-        this.logger.info({ url: ev.response.url }, 'downloadBoardingPass: PDF response detected');
-      }
-    });
-
-    // MutationObserver — track added/removed elements AND src/href attribute changes
-    await page.evaluate(() => {
-      window.__domLog = [];
-      const obs = new MutationObserver(mutations => {
-        mutations.forEach(m => {
-          if (m.type === 'childList') {
-            m.addedNodes.forEach(n => {
-              if (n.nodeType === 1) window.__domLog.push({
-                type: 'added', tag: n.tagName, class: n.className, id: n.id,
-                src: n.src || n.getAttribute?.('src') || '',
-                text: (n.innerText || '').slice(0, 200),
-              });
-            });
-            m.removedNodes.forEach(n => {
-              if (n.nodeType === 1) window.__domLog.push({ type: 'removed', tag: n.tagName, class: n.className, id: n.id });
-            });
-          } else if (m.type === 'attributes') {
-            window.__domLog.push({
-              type: 'attr-change', tag: m.target.tagName, id: m.target.id,
-              attr: m.attributeName,
-              value: (m.target.getAttribute(m.attributeName) || '').slice(0, 200),
-            });
-          }
-        });
-      });
-      obs.observe(document.body, {
-        childList: true, subtree: true,
-        attributes: true, attributeFilter: ['src', 'href', 'data'],
-      });
-      window.__domObserver = obs;
-    });
-
-    // Snapshot files already in outputDir so we can detect any new ones
-    const beforeFiles = new Set(fs.readdirSync(outputDir));
-
-    // ===== DOWNLOAD ATTEMPT LOOP =====
-    // Try up to 3 times using the same puppeteer-real-browser session.
-    // Each attempt does a full cycle: human warmup → print-intercept → click Download →
-    // rapid-scan + popup handling → slow-poll.
-    // On failure Akamai likely blocked the iframe injection — we scroll, move the mouse,
-    // and pause before the next attempt so the behavioural score recovers.
-    const downloadSelectors = [
-      // Specific selectors for print.html action bar
-      '.boarding-action-item:has(.icon-download)',
-      '.boarding-pass-action-container .boarding-action-item:first-child',
-      'i.icon-download',
-      '[class*="boarding-action-item"]:first-child',
-      // Broader selectors that worked in previous runs
-      'button::-p-text(Download)',
-      'a::-p-text(Download)',
-      '[aria-label*="Download" i]',
-      '[class*="download" i] span::-p-text(Download)',
-      '[class*="download" i]',
-      // view.html / alternate page selectors
-      'button::-p-text(Print Boarding Pass)',
-      'a::-p-text(Print Boarding Pass)',
-      '[class*="print" i] button',
-      '[class*="boardingpass" i]',
-    ];
-
-    let iframeSrc = null;
-    let iframeBodyLength = 0;
-    const MAX_DOWNLOAD_ATTEMPTS = 3;
-
-    for (let dlAttempt = 1; dlAttempt <= MAX_DOWNLOAD_ATTEMPTS; dlAttempt++) {
-      this.logger.info({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: attempt start');
-
-      // --- Human warmup — scroll for Akamai signals, then return to top so button is findable ---
-      const mouseMoves = 4 + (dlAttempt - 1) * 3;
-      const scrollDown = 220 + (dlAttempt - 1) * 80;
-
-      await page.evaluate((amt) => window.scrollBy({ top: amt, behavior: 'smooth' }), scrollDown);
-      await randomDelay(600 + dlAttempt * 200, 1100 + dlAttempt * 300);
-      // Scroll fully back — the button must be in its natural position before we look for it
-      await page.evaluate((amt) => window.scrollBy({ top: -amt, behavior: 'smooth' }), scrollDown);
-      await randomDelay(600, 1000);
-
-      // Mouse warmup: keep movements in the upper-middle reading area only.
-      // Never move into the action bar row or footer to avoid accidental hovers on other buttons.
-      try {
-        const vp = page.viewport() || { width: 1366, height: 768 };
-        for (let i = 0; i < mouseMoves; i++) {
-          await page.mouse.move(
-            Math.floor(vp.width * 0.2 + Math.random() * vp.width * 0.6),
-            Math.floor(vp.height * 0.15 + Math.random() * vp.height * 0.35),
-            { steps: 10 + Math.floor(Math.random() * 15) }
-          );
-          await randomDelay(200, 500);
+      // Cancel the cab-booking auto-redirect IndiGo fires after check-in
+      this.logger.info('downloadBoardingPass: checking for cab-redirect banner');
+      const cabCancelSelectors = [
+        'a::-p-text(CANCEL)',
+        'button::-p-text(CANCEL)',
+        '[class*="cab"] a',
+        '[class*="cab"] button',
+        'a::-p-text(Cancel)',
+        'button::-p-text(Cancel)',
+      ];
+      let cabCancelled = false;
+      for (const sel of cabCancelSelectors) {
+        const el = await page.$(sel).catch(() => null);
+        if (el) {
+          this.logger.info({ selector: sel }, 'downloadBoardingPass: cab-redirect banner found — clicking CANCEL');
+          await el.click().catch(() => {});
+          cabCancelled = true;
+          break;
         }
-      } catch (_) {}
+      }
+      if (!cabCancelled) {
+        this.logger.info('downloadBoardingPass: no cab-redirect banner (already dismissed or not present)');
+      }
+      await randomDelay(500, 1000);
 
-      this.logger.info({ dlAttempt, mouseMoves, scrollDown }, 'downloadBoardingPass: human warmup done');
+      const urlAfterCabCheck = page.url();
+      this.logger.info({ url: urlAfterCabCheck }, 'downloadBoardingPass: page URL after cab-redirect check');
 
-      // --- Reset in-page state for this attempt ---
+      // Network monitoring — IndiGo domains only
+      const INDIGO_DOMAINS = ['goindigo.in', 'app-prod-skyplus6e.goindigo.in'];
+      const SKIP_PREFIXES = ['data:', 'blob:'];
+      const tracked = new Map();
+      let pdfResponse = null;
+
+      await client.send('Network.enable').catch(() => {});
+
+      client.on('Network.requestWillBeSent', (ev) => {
+        if (SKIP_PREFIXES.some(p => ev.request.url.startsWith(p))) return;
+        if (!INDIGO_DOMAINS.some(d => ev.request.url.includes(d))) return;
+        tracked.set(ev.requestId, ev.request.url);
+      });
+
+      client.on('Network.responseReceived', (ev) => {
+        if (!tracked.has(ev.requestId)) return;
+        const isPdf = (ev.response.mimeType || '').includes('pdf') ||
+                      (ev.response.headers['content-type'] || '').includes('pdf');
+        if (isPdf) {
+          pdfResponse = { requestId: ev.requestId, url: ev.response.url };
+          this.logger.info({ url: ev.response.url }, 'downloadBoardingPass: PDF response detected');
+        }
+      });
+
+      // MutationObserver — track added/removed elements AND src/href attribute changes
       await page.evaluate(() => {
         window.__domLog = [];
-        window.__boardingPassPrintCalled = false;
-        // Re-attach print interceptor for the iframe that is about to be injected
-        if (window.__printInterceptObs) { try { window.__printInterceptObs.disconnect(); } catch (_) {} }
-        const obs = new MutationObserver(muts => {
-          for (const m of muts) {
-            for (const node of m.addedNodes) {
-              if (node.nodeType !== 1 || node.id !== 'printWindow') continue;
-              const iv = setInterval(() => {
-                try {
-                  if (node.contentWindow) {
-                    clearInterval(iv);
-                    node.contentWindow.print = () => { window.__boardingPassPrintCalled = true; };
-                  }
-                } catch (_) {}
-              }, 10);
+        const obs = new MutationObserver(mutations => {
+          mutations.forEach(m => {
+            if (m.type === 'childList') {
+              m.addedNodes.forEach(n => {
+                if (n.nodeType === 1) window.__domLog.push({
+                  type: 'added', tag: n.tagName, class: n.className, id: n.id,
+                  src: n.src || n.getAttribute?.('src') || '',
+                  text: (n.innerText || '').slice(0, 200),
+                });
+              });
+              m.removedNodes.forEach(n => {
+                if (n.nodeType === 1) window.__domLog.push({ type: 'removed', tag: n.tagName, class: n.className, id: n.id });
+              });
+            } else if (m.type === 'attributes') {
+              window.__domLog.push({
+                type: 'attr-change', tag: m.target.tagName, id: m.target.id,
+                attr: m.attributeName,
+                value: (m.target.getAttribute(m.attributeName) || '').slice(0, 200),
+              });
             }
-          }
+          });
         });
-        obs.observe(document.body, { childList: true, subtree: true });
-        window.__printInterceptObs = obs;
-      }).catch(() => {});
+        obs.observe(document.body, {
+          childList: true, subtree: true,
+          attributes: true, attributeFilter: ['src', 'href', 'data'],
+        });
+        window.__domObserver = obs;
+      });
 
-      // --- Click Download button ---
-      let clicked = false;
-      for (const sel of downloadSelectors) {
+      // Snapshot files already in outputDir so we can detect any new ones
+      const beforeFiles = new Set(fs.readdirSync(outputDir));
+
+      // ===== DOWNLOAD ATTEMPT LOOP =====
+      // Try up to 3 times using the same puppeteer-real-browser session.
+      // Each attempt does a full cycle: human warmup → print-intercept → click Download →
+      // rapid-scan + popup handling → slow-poll.
+      // On failure Akamai likely blocked the iframe injection — we scroll, move the mouse,
+      // and pause before the next attempt so the behavioural score recovers.
+        const downloadSelectors = [
+        // Specific selectors for print.html action bar
+        '.boarding-action-item:has(.icon-download)',
+        '.boarding-pass-action-container .boarding-action-item:first-child',
+        'i.icon-download',
+        '[class*="boarding-action-item"]:first-child',
+        // Broader selectors that worked in previous runs
+        'button::-p-text(Download)',
+        'a::-p-text(Download)',
+        '[aria-label*="Download" i]',
+        '[class*="download" i] span::-p-text(Download)',
+        '[class*="download" i]',
+        // view.html / alternate page selectors
+        'button::-p-text(Print Boarding Pass)',
+        'a::-p-text(Print Boarding Pass)',
+        '[class*="print" i] button',
+        '[class*="boardingpass" i]',
+      ];
+
+      let iframeSrc = null;
+      let iframeBodyLength = 0;
+      const MAX_DOWNLOAD_ATTEMPTS = 3;
+
+      for (let dlAttempt = 1; dlAttempt <= MAX_DOWNLOAD_ATTEMPTS; dlAttempt++) {
+        this.logger.info({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: attempt start');
+
+        // --- Human warmup — scroll for Akamai signals, then return to top so button is findable ---
+        const mouseMoves = 4 + (dlAttempt - 1) * 3;
+        const scrollDown = 220 + (dlAttempt - 1) * 80;
+
+        await page.evaluate((amt) => window.scrollBy({ top: amt, behavior: 'smooth' }), scrollDown);
+        await randomDelay(600 + dlAttempt * 200, 1100 + dlAttempt * 300);
+        // Scroll fully back — the button must be in its natural position before we look for it
+        await page.evaluate((amt) => window.scrollBy({ top: -amt, behavior: 'smooth' }), scrollDown);
+        await randomDelay(600, 1000);
+
+        // Mouse warmup: keep movements in the upper-middle reading area only.
+        // Never move into the action bar row or footer to avoid accidental hovers on other buttons.
         try {
-          await page.waitForSelector(sel, { timeout: 5000, visible: true });
-          this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button found — clicking');
-          await page.$eval(sel, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
-          await randomDelay(500, 800);
-          await this._moveToElement(page, sel);
-          await randomDelay(300, 600);
-          await page.click(sel);
-          this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button clicked OK');
-          clicked = true;
-          break;
-        } catch (_) {}
-      }
-
-      if (!clicked) {
-        this.logger.warn({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: download button not found on this attempt');
-        if (dlAttempt < MAX_DOWNLOAD_ATTEMPTS) continue;
-
-        // All download attempts exhausted — retry the full flow from the check-in form
-        this._downloadRetryCount = (this._downloadRetryCount || 0) + 1;
-        if (this._lastPnr && this._downloadRetryCount <= 2) {
-          this.logger.warn({ attempt: this._downloadRetryCount, maxAttempts: 3 }, 'downloadBoardingPass: download button not found — retrying from check-in form');
-          await page.goto('https://www.goindigo.in/web-check-in.html', { waitUntil: 'networkidle2', timeout: 60000 })
-            .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass retry: navigation warning'));
-          await this.humanWarmup();
-          await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
-          await this.checkIn({});
-          return this.downloadBoardingPass({ outputDir });
-        }
-
-        const dlErr = new Error(`downloadBoardingPass: Download button not found after ${MAX_DOWNLOAD_ATTEMPTS} attempts`);
-        this.logger.error({ tried: downloadSelectors }, 'downloadBoardingPass: all download selectors failed — giving up');
-        throw dlErr;
-      }
-
-      // --- 5s rapid scan after click: DOM mutations + iframe + popups + mouse drift ---
-      this.logger.info({ dlAttempt }, 'popup-track: starting 5s rapid-scan (25 × 200ms)');
-      let rapidIframeSrc = '';
-      let rapidIframeBodyLen = 0;
-      let firstPopupInfo = null;
-
-      for (let tick = 0; tick < 25; tick++) {
-        await randomDelay(200, 200);
-
-        const mutations = await page.evaluate(() => {
-          const log = window.__domLog || [];
-          window.__domLog = [];
-          return log;
-        }).catch(() => []);
-        if (mutations.length > 0) {
-          this.logger.info({ dlAttempt, tick: tick + 1, mutations }, 'popup-track: DOM mutations');
-        }
-
-        const iframeState = await page.evaluate(() => {
-          const iframe = document.getElementById('printWindow');
-          if (!iframe) return null;
-          return {
-            src: iframe.src || iframe.getAttribute('src') || '',
-            bodyLen: (iframe.contentDocument?.body?.innerHTML || '').length,
-            hidden: iframe.hidden,
-            display: iframe.style.display,
-          };
-        }).catch(() => null);
-
-        if (iframeState) {
-          rapidIframeSrc = iframeState.src;
-          rapidIframeBodyLen = iframeState.bodyLen;
-          if (iframeState.bodyLen > 100) {
-            this.logger.info({ dlAttempt, tick: tick + 1, bodyLen: iframeState.bodyLen }, 'popup-track: iframe#printWindow has HTML content');
-            break;
-          }
-          if (iframeState.src && (iframeState.src.startsWith('http') || iframeState.src.startsWith('blob:'))) {
-            this.logger.info({ dlAttempt, tick: tick + 1, src: iframeState.src.slice(0, 80) }, 'popup-track: iframe#printWindow src resolved');
-            break;
-          }
-        }
-
-        if (!firstPopupInfo) {
-          const popups = await page.evaluate(() =>
-            [...document.querySelectorAll(
-              '[role="dialog"], [class*="modal" i], [class*="popup" i], ' +
-              '[class*="overlay" i]:not(header):not(nav), .skyplus-modal, ' +
-              '[class*="bottom-sheet" i], [class*="drawer" i]'
-            )]
-              .filter(el => {
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) return false;
-                // Exclude pure backdrop elements like headerv2__menu__overlay (no text, no buttons)
-                const hasText = (el.innerText || '').trim().length > 0;
-                const hasButtons = el.querySelectorAll('button, [role="button"], a, input').length > 0;
-                return hasText || hasButtons;
-              })
-              .map(el => ({
-                tag: el.tagName, id: el.id,
-                classes: el.className.slice(0, 120),
-                text: (el.innerText || '').slice(0, 400),
-                buttons: Array.from(el.querySelectorAll('button, [role="button"], a')).map(b => ({
-                  tag: b.tagName,
-                  text: (b.innerText || b.getAttribute('aria-label') || '').trim().slice(0, 100),
-                  classes: b.className,
-                })),
-              }))
-          ).catch(() => []);
-          if (popups.length > 0) {
-            this.logger.info({ dlAttempt, tick: tick + 1, popups }, 'popup-track: visible overlays/popups detected');
-            firstPopupInfo = popups[0];
-          }
-        }
-
-        if (tick % 5 === 2) {
-          try {
-            const vp = page.viewport() || { width: 1366, height: 768 };
+          const vp = page.viewport() || { width: 1366, height: 768 };
+          for (let i = 0; i < mouseMoves; i++) {
             await page.mouse.move(
               Math.floor(vp.width * 0.2 + Math.random() * vp.width * 0.6),
-              Math.floor(vp.height * 0.2 + Math.random() * vp.height * 0.6),
-              { steps: 6 + Math.floor(Math.random() * 10) }
+              Math.floor(vp.height * 0.15 + Math.random() * vp.height * 0.35),
+              { steps: 10 + Math.floor(Math.random() * 15) }
             );
+            await randomDelay(200, 500);
+          }
+        } catch (_) {}
+
+        this.logger.info({ dlAttempt, mouseMoves, scrollDown }, 'downloadBoardingPass: human warmup done');
+
+        // --- Reset in-page state for this attempt ---
+        await page.evaluate(() => {
+          window.__domLog = [];
+          window.__boardingPassPrintCalled = false;
+          // Re-attach print interceptor for the iframe that is about to be injected
+          if (window.__printInterceptObs) { try { window.__printInterceptObs.disconnect(); } catch (_) {} }
+          const obs = new MutationObserver(muts => {
+            for (const m of muts) {
+              for (const node of m.addedNodes) {
+                if (node.nodeType !== 1 || node.id !== 'printWindow') continue;
+                const iv = setInterval(() => {
+                  try {
+                    if (node.contentWindow) {
+                      clearInterval(iv);
+                      node.contentWindow.print = () => { window.__boardingPassPrintCalled = true; };
+                    }
+                  } catch (_) {}
+                }, 10);
+              }
+            }
+          });
+          obs.observe(document.body, { childList: true, subtree: true });
+          window.__printInterceptObs = obs;
+        }).catch(() => {});
+
+        // --- Click Download button ---
+        let clicked = false;
+        for (const sel of downloadSelectors) {
+          try {
+            await page.waitForSelector(sel, { timeout: 5000, visible: true });
+            this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button found — clicking');
+            await page.$eval(sel, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+            await randomDelay(500, 800);
+            await this._moveToElement(page, sel);
+            await randomDelay(300, 600);
+            await page.click(sel);
+            this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button clicked OK');
+            clicked = true;
+            break;
           } catch (_) {}
         }
-      }
 
-      // Final drain
-      const domChanges = await page.evaluate(() => { const l = window.__domLog || []; window.__domLog = []; return l; }).catch(() => []);
-      if (domChanges.length > 0) this.logger.info({ dlAttempt, changes: domChanges }, 'popup-track: DOM mutations (final drain)');
+        if (!clicked) {
+          this.logger.warn({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: download button not found on this attempt');
+          if (dlAttempt < MAX_DOWNLOAD_ATTEMPTS) continue;
 
-      this.logger.info(
-        { dlAttempt, rapidIframeSrc: rapidIframeSrc.slice(0, 80), rapidIframeBodyLen },
-        'popup-track: rapid-scan complete'
-      );
-
-      // --- Handle popup ---
-      if (firstPopupInfo) {
-        this.logger.info({ dlAttempt, popup: firstPopupInfo }, 'popup-track: handling popup');
-        const confirmTexts = ['download', 'confirm', 'ok', 'yes', 'proceed', 'continue', 'accept', 'get', 'passenger', 'all'];
-        let handled = false;
-        for (const btn of (firstPopupInfo.buttons || [])) {
-          if (confirmTexts.some(c => btn.text.toLowerCase().includes(c))) {
-            this.logger.info({ button: btn }, 'popup-track: clicking confirm button');
-            try {
-              await page.evaluate((cls) => {
-                const el = Array.from(document.querySelectorAll('button, [role="button"], a')).find(b => b.className === cls);
-                if (el) el.click();
-              }, btn.classes);
-              this.logger.info({ button: btn }, 'popup-track: confirm button clicked');
-              handled = true;
-            } catch (e) {
-              this.logger.warn({ err: e.message }, 'popup-track: confirm click failed');
-            }
-            break;
+          // All download attempts exhausted — retry the full flow from the check-in form
+          this._downloadRetryCount = (this._downloadRetryCount || 0) + 1;
+          if (this._lastPnr && this._downloadRetryCount <= 2) {
+            this.logger.warn({ attempt: this._downloadRetryCount, maxAttempts: 3 }, 'downloadBoardingPass: download button not found — retrying from check-in form');
+            await page.goto('https://www.goindigo.in/web-check-in.html', { waitUntil: 'networkidle2', timeout: 60000 })
+              .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass retry: navigation warning'));
+            await this.humanWarmup();
+            await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
+            await this.checkIn({});
+            return this.downloadBoardingPass({ outputDir });
           }
+
+          const dlErr = new Error(`downloadBoardingPass: Download button not found after ${MAX_DOWNLOAD_ATTEMPTS} attempts`);
+          this.logger.error({ tried: downloadSelectors }, 'downloadBoardingPass: all download selectors failed — giving up');
+          // Capture error state before throwing
+          await this._captureErrorScreenshot(this._currentRunId, 'download-button-not-found').catch(() => {});
+          throw dlErr;
         }
-        if (!handled) this.logger.warn({ buttons: firstPopupInfo.buttons }, 'popup-track: no confirm button matched — all buttons logged');
-        await randomDelay(1200, 2000);
-      } else {
-        this.logger.info({ dlAttempt }, 'popup-track: no popup detected');
-      }
 
-      // --- Seed iframe vars from rapid scan ---
-      iframeSrc = (rapidIframeSrc && (rapidIframeSrc.startsWith('http') || rapidIframeSrc.startsWith('blob:')))
-        ? rapidIframeSrc : null;
-      iframeBodyLength = rapidIframeBodyLen > 100 ? rapidIframeBodyLen : 0;
+        // --- 5s rapid scan after click: DOM mutations + iframe + popups + mouse drift ---
+        this.logger.info({ dlAttempt }, 'popup-track: starting 5s rapid-scan (25 × 200ms)');
+        let rapidIframeSrc = '';
+        let rapidIframeBodyLen = 0;
+        let firstPopupInfo = null;
 
-      // --- Slow poll if rapid scan missed the iframe ---
-      if (!iframeSrc && !iframeBodyLength) {
-        this.logger.info({ dlAttempt }, 'downloadBoardingPass: iframe not found in rapid scan — slow-polling up to 15s');
-        await page.waitForSelector('iframe#printWindow', { timeout: 15000 }).catch(e => {
-          this.logger.warn({ dlAttempt, err: e.message }, 'downloadBoardingPass: iframe#printWindow did not appear');
-        });
+        for (let tick = 0; tick < 25; tick++) {
+          await randomDelay(200, 200);
 
-        for (let poll = 0; poll < 20; poll++) {
-          const result = await page.evaluate(() => {
+          const mutations = await page.evaluate(() => {
+            const log = window.__domLog || [];
+            window.__domLog = [];
+            return log;
+          }).catch(() => []);
+          if (mutations.length > 0) {
+            this.logger.info({ dlAttempt, tick: tick + 1, mutations }, 'popup-track: DOM mutations');
+          }
+
+          const iframeState = await page.evaluate(() => {
             const iframe = document.getElementById('printWindow');
-            if (!iframe) return { src: '', bodyLen: 0 };
+            if (!iframe) return null;
             return {
               src: iframe.src || iframe.getAttribute('src') || '',
               bodyLen: (iframe.contentDocument?.body?.innerHTML || '').length,
+              hidden: iframe.hidden,
+              display: iframe.style.display,
             };
-          }).catch(() => ({ src: '', bodyLen: 0 }));
+          }).catch(() => null);
 
-          if (result.src && (result.src.startsWith('http') || result.src.startsWith('blob:'))) {
-            iframeSrc = result.src;
-            this.logger.info({ dlAttempt, iframeSrc: result.src.slice(0, 80) }, 'downloadBoardingPass: iframe src resolved');
-            break;
-          }
-          if (result.bodyLen > 100) {
-            iframeBodyLength = result.bodyLen;
-            this.logger.info({ dlAttempt, bodyLen: result.bodyLen }, 'downloadBoardingPass: iframe has HTML content');
-            break;
+          if (iframeState) {
+            rapidIframeSrc = iframeState.src;
+            rapidIframeBodyLen = iframeState.bodyLen;
+            if (iframeState.bodyLen > 100) {
+              this.logger.info({ dlAttempt, tick: tick + 1, bodyLen: iframeState.bodyLen }, 'popup-track: iframe#printWindow has HTML content');
+              break;
+            }
+            if (iframeState.src && (iframeState.src.startsWith('http') || iframeState.src.startsWith('blob:'))) {
+              this.logger.info({ dlAttempt, tick: tick + 1, src: iframeState.src.slice(0, 80) }, 'popup-track: iframe#printWindow src resolved');
+              break;
+            }
           }
 
-          if (poll % 3 === 1) {
+          if (!firstPopupInfo) {
+            const popups = await page.evaluate(() =>
+              [...document.querySelectorAll(
+                '[role="dialog"], [class*="modal" i], [class*="popup" i], ' +
+                '[class*="overlay" i]:not(header):not(nav), .skyplus-modal, ' +
+                '[class*="bottom-sheet" i], [class*="drawer" i]'
+              )]
+                .filter(el => {
+                  const r = el.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0) return false;
+                  // Exclude pure backdrop elements like headerv2__menu__overlay (no text, no buttons)
+                  const hasText = (el.innerText || '').trim().length > 0;
+                  const hasButtons = el.querySelectorAll('button, [role="button"], a, input').length > 0;
+                  return hasText || hasButtons;
+                })
+                .map(el => ({
+                  tag: el.tagName, id: el.id,
+                  classes: el.className.slice(0, 120),
+                  text: (el.innerText || '').slice(0, 400),
+                  buttons: Array.from(el.querySelectorAll('button, [role="button"], a')).map(b => ({
+                    tag: b.tagName,
+                    text: (b.innerText || b.getAttribute('aria-label') || '').trim().slice(0, 100),
+                    classes: b.className,
+                  })),
+                }))
+            ).catch(() => []);
+            if (popups.length > 0) {
+              this.logger.info({ dlAttempt, tick: tick + 1, popups }, 'popup-track: visible overlays/popups detected');
+              firstPopupInfo = popups[0];
+            }
+          }
+
+          if (tick % 5 === 2) {
             try {
               const vp = page.viewport() || { width: 1366, height: 768 };
               await page.mouse.move(
                 Math.floor(vp.width * 0.2 + Math.random() * vp.width * 0.6),
                 Math.floor(vp.height * 0.2 + Math.random() * vp.height * 0.6),
-                { steps: 5 + Math.floor(Math.random() * 8) }
+                { steps: 6 + Math.floor(Math.random() * 10) }
               );
             } catch (_) {}
           }
-
-          await randomDelay(500, 500);
         }
-      } else {
-        this.logger.info({ dlAttempt, iframeSrc: iframeSrc?.slice(0, 80) || '', iframeBodyLength }, 'downloadBoardingPass: iframe resolved during rapid scan');
-      }
 
-      // --- Break if iframe found, otherwise prepare for next attempt ---
-      if (iframeSrc || iframeBodyLength) {
-        this.logger.info({ dlAttempt }, 'downloadBoardingPass: iframe found — proceeding to PDF extraction');
-        break;
-      }
+        // Final drain
+        const domChanges = await page.evaluate(() => { const l = window.__domLog || []; window.__domLog = []; return l; }).catch(() => []);
+        if (domChanges.length > 0) this.logger.info({ dlAttempt, changes: domChanges }, 'popup-track: DOM mutations (final drain)');
 
-      this.logger.warn({ dlAttempt }, 'downloadBoardingPass: Akamai likely blocked iframe injection on this attempt');
-
-      if (dlAttempt < MAX_DOWNLOAD_ATTEMPTS) {
-        // Pause with extra scroll + mouse to rebuild Akamai behavioural score before retry
-        this.logger.info({ dlAttempt }, 'downloadBoardingPass: pausing with human activity before retry');
-        await page.evaluate(() => window.scrollBy({ top: -300, behavior: 'smooth' }));
-        await randomDelay(1500, 2500);
-        try {
-          const vp = page.viewport() || { width: 1366, height: 768 };
-          for (let i = 0; i < 5; i++) {
-            await page.mouse.move(
-              Math.floor(vp.width * 0.1 + Math.random() * vp.width * 0.8),
-              Math.floor(vp.height * 0.1 + Math.random() * vp.height * 0.8),
-              { steps: 15 + Math.floor(Math.random() * 20) }
-            );
-            await randomDelay(300, 700);
-          }
-        } catch (_) {}
-        await page.evaluate(() => window.scrollBy({ top: 200, behavior: 'smooth' }));
-        await randomDelay(1000, 2000);
-      }
-    }
-
-    if (!iframeSrc && !iframeBodyLength) {
-      this.logger.warn({ maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: iframe not found after all attempts — Akamai blocked; proceeding to HTML-extract fallback');
-    }
-
-    // --- Download via browser-context fetch (preserves session cookies, works headful) ---
-    if (iframeSrc) {
-      this.logger.info({ url: iframeSrc.startsWith('blob:') ? iframeSrc.slice(0, 80) + '…' : iframeSrc }, 'downloadBoardingPass: fetching iframe content via page.evaluate fetch');
-      try {
-        const base64Data = await page.evaluate(async (url) => {
-          const resp = await fetch(url);
-          if (!resp.ok) throw new Error(`fetch failed: ${resp.status} ${resp.statusText}`);
-          const buf = await resp.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          // Convert to base64 in chunks to avoid call stack overflow on large files
-          const chunkSize = 8192;
-          let binary = '';
-          for (let i = 0; i < bytes.length; i += chunkSize) {
-            binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.length)));
-          }
-          return btoa(binary);
-        }, iframeSrc);
-
-        const fileName = `boarding-pass-${Date.now()}.pdf`;
-        const filePath = path.join(outputDir, fileName);
-        fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
-        this.logger.info({ filePath }, 'downloadBoardingPass: iframe content saved via fetch');
-        return filePath;
-      } catch (e) {
-        this.logger.warn({ err: e.message }, 'downloadBoardingPass: iframe fetch failed — trying next approach');
-      }
-    }
-
-    // --- Fallback: get PDF body from CDP network response (if PDF URL was intercepted) ---
-    if (pdfResponse) {
-      this.logger.info({ url: pdfResponse.url }, 'downloadBoardingPass: fetching PDF body via CDP getResponseBody');
-      try {
-        const bodyResult = await client.send('Network.getResponseBody', { requestId: pdfResponse.requestId });
-        const fileName = `boarding-pass-${Date.now()}.pdf`;
-        const filePath = path.join(outputDir, fileName);
-        fs.writeFileSync(filePath, Buffer.from(bodyResult.body, bodyResult.base64Encoded ? 'base64' : 'utf8'));
-        this.logger.info({ filePath }, 'downloadBoardingPass: PDF saved via CDP getResponseBody');
-        return filePath;
-      } catch (e) {
-        this.logger.warn({ err: e.message }, 'downloadBoardingPass: CDP getResponseBody failed');
-      }
-    }
-
-    // --- Fallback: navigate new page to iframe src URL (same browser session = same cookies) ---
-    if (iframeSrc && iframeSrc.startsWith('http')) {
-      this.logger.info({ url: iframeSrc }, 'downloadBoardingPass: opening new page to iframe src URL');
-      let newPage = null;
-      try {
-        newPage = await this.browser.newPage();
-        const newClient = await newPage.createCDPSession();
-        await newClient.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: outputDir, eventsEnabled: true }).catch(() => {});
-        await newClient.send('Network.enable').catch(() => {});
-        let iframePdfRequestId = null;
-        newClient.on('Network.responseReceived', ev => {
-          const isPdf = (ev.response.mimeType || '').includes('pdf') || (ev.response.headers['content-type'] || '').includes('pdf');
-          if (isPdf) iframePdfRequestId = ev.requestId;
-        });
-
-        await newPage.goto(iframeSrc, { waitUntil: 'networkidle2', timeout: 30000 });
-        await randomDelay(2000, 3000);
-
-        // Check if navigation triggered a browser download
-        const afterFiles = fs.readdirSync(outputDir).filter(
-          f => !beforeFiles.has(f) && !f.endsWith('.crdownload') && !f.endsWith('.tmp')
+        this.logger.info(
+          { dlAttempt, rapidIframeSrc: rapidIframeSrc.slice(0, 80), rapidIframeBodyLen },
+          'popup-track: rapid-scan complete'
         );
-        if (afterFiles.length > 0) {
-          const file = path.join(outputDir, afterFiles[0]);
-          this.logger.info({ file }, 'downloadBoardingPass: file downloaded via iframe URL navigation');
-          await newPage.close().catch(() => {});
-          return file;
-        }
 
-        // Try CDP response body from the new page
-        if (iframePdfRequestId) {
-          const bodyResult = await newClient.send('Network.getResponseBody', { requestId: iframePdfRequestId }).catch(() => null);
-          if (bodyResult) {
-            const fileName = `boarding-pass-${Date.now()}.pdf`;
-            const filePath = path.join(outputDir, fileName);
-            fs.writeFileSync(filePath, Buffer.from(bodyResult.body, bodyResult.base64Encoded ? 'base64' : 'utf8'));
-            this.logger.info({ filePath }, 'downloadBoardingPass: PDF saved via CDP getResponseBody (new page)');
-            await newPage.close().catch(() => {});
-            return filePath;
+        // --- Handle popup ---
+        if (firstPopupInfo) {
+          this.logger.info({ dlAttempt, popup: firstPopupInfo }, 'popup-track: handling popup');
+          const confirmTexts = ['download', 'confirm', 'ok', 'yes', 'proceed', 'continue', 'accept', 'get', 'passenger', 'all'];
+          let handled = false;
+          for (const btn of (firstPopupInfo.buttons || [])) {
+            if (confirmTexts.some(c => btn.text.toLowerCase().includes(c))) {
+              this.logger.info({ button: btn }, 'popup-track: clicking confirm button');
+              try {
+                await page.evaluate((cls) => {
+                  const el = Array.from(document.querySelectorAll('button, [role="button"], a')).find(b => b.className === cls);
+                  if (el) el.click();
+                }, btn.classes);
+                this.logger.info({ button: btn }, 'popup-track: confirm button clicked');
+                handled = true;
+              } catch (e) {
+                this.logger.warn({ err: e.message }, 'popup-track: confirm click failed');
+              }
+              break;
+            }
           }
+          if (!handled) this.logger.warn({ buttons: firstPopupInfo.buttons }, 'popup-track: no confirm button matched — all buttons logged');
+          await randomDelay(1200, 2000);
+        } else {
+          this.logger.info({ dlAttempt }, 'popup-track: no popup detected');
         }
 
-        // Print the new page as PDF using Puppeteer
-        const fileName = `boarding-pass-${Date.now()}.pdf`;
-        const filePath = path.join(outputDir, fileName);
-        await newPage.pdf({ path: filePath, format: 'A4', printBackground: true, margin: { top: '0', bottom: '0', left: '0', right: '0' } });
-        this.logger.info({ filePath }, 'downloadBoardingPass: page printed to PDF via Puppeteer (new page)');
-        await newPage.close().catch(() => {});
-        return filePath;
-      } catch (e) {
-        this.logger.warn({ err: e.message }, 'downloadBoardingPass: new-page iframe navigation failed');
-        if (newPage) await newPage.close().catch(() => {});
-      }
-    }
+        // --- Seed iframe vars from rapid scan ---
+        iframeSrc = (rapidIframeSrc && (rapidIframeSrc.startsWith('http') || rapidIframeSrc.startsWith('blob:')))
+          ? rapidIframeSrc : null;
+        iframeBodyLength = rapidIframeBodyLen > 100 ? rapidIframeBodyLen : 0;
 
-    // --- PRIMARY: render iframe content in a new page → CDP Page.printToPDF ---
-    // IndiGo injects a boarding pass into iframe#printWindow and calls
-    // iframe.contentWindow.print(). We replicate what Chrome's print dialog does:
-    // render the iframe HTML in a standalone page at the SAME viewport size as
-    // the original iframe, then print to A4 with preferCSSPageSize:false so
-    // Chrome scales to fill the paper exactly as the native dialog does.
-    if (iframeBodyLength > 100) {
-      this.logger.info({ iframeBodyLength }, 'downloadBoardingPass: rendering iframe boarding-pass HTML in new page');
-      let bpPage = null;
-      try {
-        // Extract HTML + the iframe's actual rendered scroll dimensions in one call.
-        // scrollWidth/scrollHeight reflect the true content size at desktop viewport,
-        // which we'll use as the new page's viewport so CSS breakpoints fire identically.
-        const { iframeHtml: rawHtml, iframeScrollW, iframeScrollH } = await page.evaluate(() => {
-          const iframe = document.getElementById('printWindow');
-          if (!iframe || !iframe.contentDocument) return { iframeHtml: '', iframeScrollW: 1200, iframeScrollH: 900 };
-          const doc = iframe.contentDocument;
-          return {
-            iframeHtml: doc.documentElement.outerHTML || '',
-            iframeScrollW: Math.round(doc.documentElement.scrollWidth || doc.body?.scrollWidth || 1200),
-            iframeScrollH: Math.round(doc.documentElement.scrollHeight || doc.body?.scrollHeight || 900),
-          };
-        });
-
-        this.logger.info({ iframeScrollW, iframeScrollH }, 'downloadBoardingPass: iframe content dimensions');
-
-        let iframeHtml = rawHtml;
-        if (iframeHtml && iframeHtml.length > 100) {
-          // Add base href so all relative URLs (images, fonts, stylesheets) resolve correctly
-          iframeHtml = iframeHtml.replace(/<head([^>]*)>/i, m => `${m}<base href="https://www.goindigo.in/">`);
-
-          bpPage = await this.browser.newPage();
-          const bpClient = await bpPage.createCDPSession();
-
-          // Set viewport to match the iframe's original rendered width so:
-          // 1) Desktop CSS breakpoints fire identically to the original iframe
-          // 2) Any JS that reads window.innerWidth at load time gets the same value
-          // 3) Fonts and element sizes match what Chrome's print dialog sees
-          const vpWidth  = Math.max(iframeScrollW, 900);  // floor at 900 to stay in desktop CSS
-          const vpHeight = Math.max(iframeScrollH, 900);
-          await bpPage.setViewport({ width: vpWidth, height: vpHeight });
-
-          // Navigate to goindigo.in BEFORE calling setContent to establish the right
-          // security origin. IndiGo's CDN fonts have CORS headers allowing goindigo.in
-          // but not null. Puppeteer v14+ setContent() uses document.open/write/close
-          // directly (no about:blank navigation), so the page keeps the goindigo.in
-          // origin and font CORS checks pass. Without this, every font request fails.
-          this.logger.info('downloadBoardingPass: establishing goindigo.in origin for font CORS');
-          await bpPage.goto('https://www.goindigo.in/', { waitUntil: 'domcontentloaded', timeout: 20000 })
-            .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass: origin-nav warning (non-fatal)'));
-
-          this.logger.info({ vpWidth, vpHeight }, 'downloadBoardingPass: new page viewport set');
-          // networkidle2 ensures IndiGo's CDN stylesheets and web fonts finish loading
-          await bpPage.setContent(iframeHtml, { waitUntil: 'networkidle2', timeout: 45000 });
-
-          // Inject minimal overrides AFTER all external stylesheets load.
-          // Do NOT touch font-family on ::before/::after — IndiGo's icon font
-          // renders the → arrow using Private Use Area codepoints; replacing it
-          // causes → to show as □.
-          await bpPage.evaluate(() => {
-            const style = document.createElement('style');
-            style.textContent = [
-              '@page { margin: 0 !important; }',
-              '* { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }',
-              'body { margin: 0 !important; padding: 0 !important; }',
-            ].join('\n');
-            document.head.appendChild(style);
+        // --- Slow poll if rapid scan missed the iframe ---
+        if (!iframeSrc && !iframeBodyLength) {
+          this.logger.info({ dlAttempt }, 'downloadBoardingPass: iframe not found in rapid scan — slow-polling up to 15s');
+          await page.waitForSelector('iframe#printWindow', { timeout: 15000 }).catch(e => {
+            this.logger.warn({ dlAttempt, err: e.message }, 'downloadBoardingPass: iframe#printWindow did not appear');
           });
 
-          // Pre-load ALL IndiGo font faces before printing.
-          // Poppins-SemiBold / Medium / Light and BauhausStd-Medium are "unloaded"
-          // at diagnostic time (browser hasn't rendered elements that need them yet),
-          // but Chrome's print layout may request them for bold data values.
-          // Forcing load now ensures they're ready before Page.printToPDF runs.
-          await bpPage.evaluate(() => Promise.allSettled([
+          for (let poll = 0; poll < 20; poll++) {
+            const result = await page.evaluate(() => {
+              const iframe = document.getElementById('printWindow');
+              if (!iframe) return { src: '', bodyLen: 0 };
+              return {
+                src: iframe.src || iframe.getAttribute('src') || '',
+                bodyLen: (iframe.contentDocument?.body?.innerHTML || '').length,
+              };
+            }).catch(() => ({ src: '', bodyLen: 0 }));
+
+            if (result.src && (result.src.startsWith('http') || result.src.startsWith('blob:'))) {
+              iframeSrc = result.src;
+              this.logger.info({ dlAttempt, iframeSrc: result.src.slice(0, 80) }, 'downloadBoardingPass: iframe src resolved');
+              break;
+            }
+            if (result.bodyLen > 100) {
+              iframeBodyLength = result.bodyLen;
+              this.logger.info({ dlAttempt, bodyLen: result.bodyLen }, 'downloadBoardingPass: iframe has HTML content');
+              break;
+            }
+
+            if (poll % 3 === 1) {
+              try {
+                const vp = page.viewport() || { width: 1366, height: 768 };
+                await page.mouse.move(
+                  Math.floor(vp.width * 0.2 + Math.random() * vp.width * 0.6),
+                  Math.floor(vp.height * 0.2 + Math.random() * vp.height * 0.6),
+                  { steps: 5 + Math.floor(Math.random() * 8) }
+                );
+              } catch (_) {}
+            }
+
+            await randomDelay(500, 500);
+          }
+        } else {
+          this.logger.info({ dlAttempt, iframeSrc: iframeSrc?.slice(0, 80) || '', iframeBodyLength }, 'downloadBoardingPass: iframe resolved during rapid scan');
+        }
+
+        // --- Break if iframe found, otherwise prepare for next attempt ---
+        if (iframeSrc || iframeBodyLength) {
+          this.logger.info({ dlAttempt }, 'downloadBoardingPass: iframe found — proceeding to PDF extraction');
+          break;
+        }
+
+        this.logger.warn({ dlAttempt }, 'downloadBoardingPass: Akamai likely blocked iframe injection on this attempt');
+
+        if (dlAttempt < MAX_DOWNLOAD_ATTEMPTS) {
+          // Pause with extra scroll + mouse to rebuild Akamai behavioural score before retry
+          this.logger.info({ dlAttempt }, 'downloadBoardingPass: pausing with human activity before retry');
+          await page.evaluate(() => window.scrollBy({ top: -300, behavior: 'smooth' }));
+          await randomDelay(1500, 2500);
+          try {
+            const vp = page.viewport() || { width: 1366, height: 768 };
+            for (let i = 0; i < 5; i++) {
+              await page.mouse.move(
+                Math.floor(vp.width * 0.1 + Math.random() * vp.width * 0.8),
+                Math.floor(vp.height * 0.1 + Math.random() * vp.height * 0.8),
+                { steps: 15 + Math.floor(Math.random() * 20) }
+              );
+              await randomDelay(300, 700);
+            }
+          } catch (_) {}
+          await page.evaluate(() => window.scrollBy({ top: 200, behavior: 'smooth' }));
+          await randomDelay(1000, 2000);
+        }
+      }
+
+      if (!iframeSrc && !iframeBodyLength) {
+        this.logger.warn({ maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: iframe not found after all attempts — Akamai blocked; proceeding to HTML-extract fallback');
+      }
+
+      // --- Download via browser-context fetch (preserves session cookies, works headful) ---
+      if (iframeSrc) {
+        this.logger.info({ url: iframeSrc.startsWith('blob:') ? iframeSrc.slice(0, 80) + '…' : iframeSrc }, 'downloadBoardingPass: fetching iframe content via page.evaluate fetch');
+        try {
+          const base64Data = await page.evaluate(async (url) => {
+            const resp = await fetch(url);
+            if (!resp.ok) throw new Error(`fetch failed: ${resp.status} ${resp.statusText}`);
+            const buf = await resp.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            // Convert to base64 in chunks to avoid call stack overflow on large files
+            const chunkSize = 8192;
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.length)));
+            }
+            return btoa(binary);
+          }, iframeSrc);
+
+          const fileName = `boarding-pass-${Date.now()}.pdf`;
+          const filePath = path.join(outputDir, fileName);
+          fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
+          this.logger.info({ filePath }, 'downloadBoardingPass: iframe content saved via fetch');
+          return filePath;
+        } catch (e) {
+          this.logger.warn({ err: e.message }, 'downloadBoardingPass: iframe fetch failed — trying next approach');
+        }
+      }
+
+      // --- Fallback: get PDF body from CDP network response (if PDF URL was intercepted) ---
+      if (pdfResponse) {
+        this.logger.info({ url: pdfResponse.url }, 'downloadBoardingPass: fetching PDF body via CDP getResponseBody');
+        try {
+          const bodyResult = await client.send('Network.getResponseBody', { requestId: pdfResponse.requestId });
+          const fileName = `boarding-pass-${Date.now()}.pdf`;
+          const filePath = path.join(outputDir, fileName);
+          fs.writeFileSync(filePath, Buffer.from(bodyResult.body, bodyResult.base64Encoded ? 'base64' : 'utf8'));
+          this.logger.info({ filePath }, 'downloadBoardingPass: PDF saved via CDP getResponseBody');
+          return filePath;
+        } catch (e) {
+          this.logger.warn({ err: e.message }, 'downloadBoardingPass: CDP getResponseBody failed');
+        }
+      }
+
+      // --- Fallback: navigate new page to iframe src URL (same browser session = same cookies) ---
+      if (iframeSrc && iframeSrc.startsWith('http')) {
+        this.logger.info({ url: iframeSrc }, 'downloadBoardingPass: opening new page to iframe src URL');
+        let newPage = null;
+        let newClient = null;
+        try {
+          newPage = await this.browser.newPage();
+          newClient = await newPage.createCDPSession();
+          await newClient.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: outputDir, eventsEnabled: true }).catch(() => {});
+          await newClient.send('Network.enable').catch(() => {});
+          let iframePdfRequestId = null;
+          newClient.on('Network.responseReceived', ev => {
+            const isPdf = (ev.response.mimeType || '').includes('pdf') || (ev.response.headers['content-type'] || '').includes('pdf');
+            if (isPdf) iframePdfRequestId = ev.requestId;
+          });
+
+          await newPage.goto(iframeSrc, { waitUntil: 'networkidle2', timeout: 30000 });
+          await randomDelay(2000, 3000);
+
+          // Check if navigation triggered a browser download
+          const afterFiles = fs.readdirSync(outputDir).filter(
+            f => !beforeFiles.has(f) && !f.endsWith('.crdownload') && !f.endsWith('.tmp')
+          );
+          if (afterFiles.length > 0) {
+            const file = path.join(outputDir, afterFiles[0]);
+            this.logger.info({ file }, 'downloadBoardingPass: file downloaded via iframe URL navigation');
+            if (newClient) await newClient.detach().catch(() => {});
+            await newPage.close().catch(() => {});
+            return file;
+          }
+
+          // Try CDP response body from the new page
+          if (iframePdfRequestId) {
+            const bodyResult = await newClient.send('Network.getResponseBody', { requestId: iframePdfRequestId }).catch(() => null);
+            if (bodyResult) {
+              const fileName = `boarding-pass-${Date.now()}.pdf`;
+              const filePath = path.join(outputDir, fileName);
+              fs.writeFileSync(filePath, Buffer.from(bodyResult.body, bodyResult.base64Encoded ? 'base64' : 'utf8'));
+              this.logger.info({ filePath }, 'downloadBoardingPass: PDF saved via CDP getResponseBody (new page)');
+              if (newClient) await newClient.detach().catch(() => {});
+              await newPage.close().catch(() => {});
+              return filePath;
+            }
+          }
+
+          // Print the new page as PDF using Puppeteer
+          const fileName = `boarding-pass-${Date.now()}.pdf`;
+          const filePath = path.join(outputDir, fileName);
+          await newPage.pdf({ path: filePath, format: 'A4', printBackground: true, margin: { top: '0', bottom: '0', left: '0', right: '0' } });
+          this.logger.info({ filePath }, 'downloadBoardingPass: page printed to PDF via Puppeteer (new page)');
+          if (newClient) await newClient.detach().catch(() => {});
+          await newPage.close().catch(() => {});
+          return filePath;
+        } catch (e) {
+          this.logger.warn({ err: e.message }, 'downloadBoardingPass: new-page iframe navigation failed');
+          if (newClient) await newClient.detach().catch(() => {});
+          if (newPage) await newPage.close().catch(() => {});
+        }
+      }
+
+      // --- PRIMARY: render iframe content in a new page → CDP Page.printToPDF ---
+      // IndiGo injects a boarding pass into iframe#printWindow and calls
+      // iframe.contentWindow.print(). We replicate what Chrome's print dialog does:
+      // render the iframe HTML in a standalone page at the SAME viewport size as
+      // the original iframe, then print to A4 with preferCSSPageSize:false so
+      // Chrome scales to fill the paper exactly as the native dialog does.
+      if (iframeBodyLength > 100) {
+        this.logger.info({ iframeBodyLength }, 'downloadBoardingPass: rendering iframe boarding-pass HTML in new page');
+        let bpPage = null;
+        try {
+          // Extract HTML + the iframe's actual rendered scroll dimensions in one call.
+          // scrollWidth/scrollHeight reflect the true content size at desktop viewport,
+          // which we'll use as the new page's viewport so CSS breakpoints fire identically.
+          const { iframeHtml: rawHtml, iframeScrollW, iframeScrollH } = await page.evaluate(() => {
+            const iframe = document.getElementById('printWindow');
+            if (!iframe || !iframe.contentDocument) return { iframeHtml: '', iframeScrollW: 1200, iframeScrollH: 900 };
+            const doc = iframe.contentDocument;
+            return {
+              iframeHtml: doc.documentElement.outerHTML || '',
+              iframeScrollW: Math.round(doc.documentElement.scrollWidth || doc.body?.scrollWidth || 1200),
+              iframeScrollH: Math.round(doc.documentElement.scrollHeight || doc.body?.scrollHeight || 900),
+            };
+          });
+
+          this.logger.info({ iframeScrollW, iframeScrollH }, 'downloadBoardingPass: iframe content dimensions');
+
+          let iframeHtml = rawHtml;
+          if (iframeHtml && iframeHtml.length > 100) {
+            // Add base href so all relative URLs (images, fonts, stylesheets) resolve correctly
+            iframeHtml = iframeHtml.replace(/<head([^>]*)>/i, m => `${m}<base href="https://www.goindigo.in/">`);
+
+            bpPage = await this.browser.newPage();
+            let bpClient = await bpPage.createCDPSession();
+
+            // Set viewport to match the iframe's original rendered width so:
+            // 1) Desktop CSS breakpoints fire identically to the original iframe
+            // 2) Any JS that reads window.innerWidth at load time gets the same value
+            // 3) Fonts and element sizes match what Chrome's print dialog sees
+            const vpWidth  = Math.max(iframeScrollW, 900);  // floor at 900 to stay in desktop CSS
+            const vpHeight = Math.max(iframeScrollH, 900);
+            await bpPage.setViewport({ width: vpWidth, height: vpHeight });
+
+            // Navigate to goindigo.in BEFORE calling setContent to establish the right
+            // security origin. IndiGo's CDN fonts have CORS headers allowing goindigo.in
+            // but not null. Puppeteer v14+ setContent() uses document.open/write/close
+            // directly (no about:blank navigation), so the page keeps the goindigo.in
+            // origin and font CORS checks pass. Without this, every font request fails.
+            this.logger.info('downloadBoardingPass: establishing goindigo.in origin for font CORS');
+            await bpPage.goto('https://www.goindigo.in/', { waitUntil: 'domcontentloaded', timeout: 20000 })
+              .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass: origin-nav warning (non-fatal)'));
+
+            this.logger.info({ vpWidth, vpHeight }, 'downloadBoardingPass: new page viewport set');
+            // networkidle2 ensures IndiGo's CDN stylesheets and web fonts finish loading
+            await bpPage.setContent(iframeHtml, { waitUntil: 'networkidle2', timeout: 45000 });
+
+            // Inject minimal overrides AFTER all external stylesheets load.
+            // Do NOT touch font-family on ::before/::after — IndiGo's icon font
+            // renders the → arrow using Private Use Area codepoints; replacing it
+            // causes → to show as □.
+            await bpPage.evaluate(() => {
+              const style = document.createElement('style');
+              style.textContent = [
+                '@page { margin: 0 !important; }',
+                '* { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }',
+                'body { margin: 0 !important; padding: 0 !important; }',
+              ].join('\n');
+              document.head.appendChild(style);
+            });
+
+            // Pre-load ALL IndiGo font faces before printing.
+            // Poppins-SemiBold / Medium / Light and BauhausStd-Medium are "unloaded"
+            // at diagnostic time (browser hasn't rendered elements that need them yet),
+            // but Chrome's print layout may request them for bold data values.
+            // Forcing load now ensures they're ready before Page.printToPDF runs.
+            await bpPage.evaluate(() => Promise.allSettled([
+              document.fonts.load('1em Poppins-Regular'),
+              document.fonts.load('1em Poppins-SemiBold'),
+              document.fonts.load('1em Poppins-Medium'),
+              document.fonts.load('1em Poppins-Light'),
+              document.fonts.load('1em BauhausStd-Medium'),
+              document.fonts.load('1em indigo-icons'),
+            ])).catch(() => {});
+
+            // Wait for all font loading to settle
+            await bpPage.evaluate(() => document.fonts.ready).catch(() => {});
+
+            // ── PDF diagnostics ──────────────────────────────────────────────────
+            // Captures the exact browser state at print time so we can compare
+            // font-family / font-size / font-weight / alignment against the manual PDF.
+            // Full structured data lands in run.json (pino/file, no truncation).
+            // Summary lines go to console for quick eyeballing.
+            const pdfDiag = await bpPage.evaluate(() => {
+              // ── 1. Stylesheets ────────────────────────────────────────────────
+              const sheets = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map(link => {
+                let status = 'NOT_LOADED';
+                let ruleCount = 0;
+                const sheet = link.sheet;
+                if (sheet) {
+                  try { ruleCount = sheet.cssRules?.length || 0; status = 'SAME_ORIGIN'; }
+                  catch (_) { status = 'CROSS_ORIGIN_LOADED'; } // CORS blocks JS read but browser applies styles
+                }
+                return { href: link.href || link.getAttribute('href') || '(no href)', status, ruleCount };
+              });
+
+              // ── 2. Inline <style> blocks ──────────────────────────────────────
+              const inlineStyles = Array.from(document.querySelectorAll('style')).map((s, i) => {
+                let rules = 0;
+                try { rules = s.sheet?.cssRules?.length || 0; } catch (_) {}
+                return { i, rules, snip: s.textContent?.trim().replace(/\s+/g, ' ').slice(0, 120) };
+              });
+
+              // ── 3. Font-face loading ──────────────────────────────────────────
+              const fonts = [];
+              document.fonts.forEach(f => {
+                fonts.push({ family: f.family, weight: f.weight, style: f.style, status: f.status });
+              });
+
+              // ── 4. Key element computed styles ────────────────────────────────
+              const elInfo = (sel) => {
+                let el = null;
+                try { el = document.querySelector(sel); } catch (_) { return { found: false, err: 'bad selector' }; }
+                if (!el) return { found: false };
+                const cs = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                return {
+                  found: true,
+                  tag: el.tagName,
+                  cls: String(el.className || '').slice(0, 80),
+                  text: (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60),
+                  fontFamily:    cs.fontFamily,
+                  fontSize:      cs.fontSize,
+                  fontWeight:    cs.fontWeight,
+                  lineHeight:    cs.lineHeight,
+                  letterSpacing: cs.letterSpacing,
+                  textTransform: cs.textTransform,
+                  textAlign:     cs.textAlign,
+                  color:         cs.color,
+                  rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
+                };
+              };
+
+              const targets = [
+                ['body',           'body'],
+                ['h1',             'h1'],
+                ['h2',             'h2'],
+                ['h3',             'h3'],
+                ['passenger-name', '[class*="passenger"][class*="name"],[class*="passengerName"],[class*="passenger-name"]'],
+                ['pnr',            '[class*="pnr"],[class*="booking-ref"],[class*="bookingRef"],[class*="reference"]'],
+                ['origin-city',    '[class*="origin"][class*="city"],[class*="originCity"],[class*="from-city"],[class*="fromCity"]'],
+                ['dest-city',      '[class*="dest"][class*="city"],[class*="destCity"],[class*="to-city"],[class*="toCity"]'],
+                ['iata-code',      '[class*="iata"],[class*="airport-code"],[class*="airportCode"]'],
+                ['flight-number',  '[class*="flight-number"],[class*="flightNumber"],[class*="flight-no"],[class*="flightNo"]'],
+                ['dep-time',       '[class*="departure-time"],[class*="departureTime"],[class*="dep-time"],[class*="depTime"]'],
+                ['arr-time',       '[class*="arrival-time"],[class*="arrivalTime"],[class*="arr-time"],[class*="arrTime"]'],
+                ['seat',           '[class*="seat-number"],[class*="seatNumber"],[class*="seat-no"],[class*="seat-num"]'],
+                ['cabin-class',    '[class*="cabin-class"],[class*="cabinClass"],[class*="travel-class"],[class*="classType"]'],
+                ['terminal',       '[class*="terminal"]'],
+                ['gate',           '[class*="gate"]'],
+                ['barcode',        '[class*="barcode"],canvas'],
+                ['baggage',        '[class*="baggage"],[class*="luggage"]'],
+                ['first-span',     'span:first-of-type'],
+              ];
+              const elements = {};
+              for (const [label, sel] of targets) elements[label] = elInfo(sel);
+
+              // ── 5. @page rule text (inline sheets only, CORS sheets inaccessible) ─
+              const pageRules = [];
+              document.querySelectorAll('style').forEach(s => {
+                try {
+                  for (const r of (s.sheet?.cssRules || [])) {
+                    if (r.type === CSSRule.PAGE_RULE) pageRules.push(r.cssText.slice(0, 200));
+                  }
+                } catch (_) {}
+              });
+
+              // ── 6. Viewport / body layout ─────────────────────────────────────
+              return {
+                viewport: { w: window.innerWidth, h: window.innerHeight },
+                body: { offsetW: document.body.offsetWidth, scrollW: document.body.scrollWidth, clientW: document.body.clientWidth },
+                sheets, inlineStyles, fonts, elements, pageRules,
+              };
+            }).catch(e => ({ error: e.message }));
+
+            // Log condensed diagnostics — sheets and inlineStyles omitted (too verbose)
+            this.logger.info({
+              pdfDiag: {
+                viewport: pdfDiag.viewport,
+                body: pdfDiag.body,
+                fonts: pdfDiag.fonts,
+                elements: pdfDiag.elements,
+                pageRules: pdfDiag.pageRules,
+              },
+            }, 'pdf-diagnostics: full pre-print browser state');
+
+            // Warn only if fonts failed to load — that's the only actionable outcome
+            const errorFonts = (pdfDiag.fonts || []).filter(f => f.status === 'error');
+            if (errorFonts.length > 0) {
+              this.logger.warn({ errorFamilies: [...new Set(errorFonts.map(f => f.family))] }, 'pdf-diagnostics: font load errors — fallback font will render in PDF');
+            }
+
+            // ── MARGIN TRACE ─────────────────────────────────────────────────────
+            // Captures exact margin/padding on every boarding pass container so we
+            // can compute the on-paper whitespace and compare to the manual PDF.
+            const marginTrace = await bpPage.evaluate(() => {
+              const A4_W_PX = 793.7;   // A4 at 96dpi (8.27in × 96)
+              const A4_H_PX = 1122.5;  // A4 at 96dpi (11.69in × 96)
+
+              const traceEl = (sel) => {
+                let el;
+                try { el = document.querySelector(sel); } catch (_) { return null; }
+                if (!el) return null;
+                const cs  = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                return {
+                  sel,
+                  tag: el.tagName,
+                  cls: String(el.className || '').slice(0, 80),
+                  // bounding rect in screen pixels
+                  rect: { x: Math.round(rect.left), y: Math.round(rect.top),
+                          w: Math.round(rect.width), h: Math.round(rect.height) },
+                  // computed box model (screen pixels)
+                  margin:  { top: cs.marginTop,    right: cs.marginRight,
+                             bottom: cs.marginBottom, left: cs.marginLeft },
+                  padding: { top: cs.paddingTop,   right: cs.paddingRight,
+                             bottom: cs.paddingBottom, left: cs.paddingLeft },
+                  border:  { top: cs.borderTopWidth, right: cs.borderRightWidth,
+                             bottom: cs.borderBottomWidth, left: cs.borderLeftWidth },
+                };
+              };
+
+              // Candidates for the outermost boarding pass wrapper
+              const containerSelectors = [
+                'body',
+                '[class*="boarding-pass-wrapper"]',
+                '[class*="boarding-pass-container"]',
+                '[class*="boarding-pass-card"]',
+                '[class*="boardingPass"]:not(nav):not(header)',
+                '[class*="print-container"]',
+                '[class*="bp-container"]',
+                '[class*="checkin-boarding"]',
+                // first direct child of body that is a div
+                'body > div:first-child',
+                'body > div:nth-child(2)',
+              ];
+
+              const containers = containerSelectors
+                .map(sel => traceEl(sel))
+                .filter(Boolean);
+
+              // Viewport and page dimensions
+              const vpW = window.innerWidth;
+              const vpH = window.innerHeight;
+              // Scale factor when printing at zero paper margins to A4
+              const scaleX = A4_W_PX / vpW;
+              const scaleY = A4_H_PX / vpH;
+              const printScale = Math.min(scaleX, scaleY); // Chrome uses min to preserve aspect
+
+              // Derive on-paper margins (mm) for each container
+              // 1px at 96dpi = 0.2646mm; after scaling, 1px_screen → printScale px_paper
+              const pxToMm = px => parseFloat((parseFloat(px) * printScale * 0.2646).toFixed(2));
+
+              const containersPaper = containers.map(c => ({
+                sel: c.sel,
+                tag: c.tag,
+                cls: c.cls,
+                rect_screen_px: c.rect,
+                // Gap between element edge and body edge (screen pixels)
+                gapFromBody: {
+                  top:    c.rect.y,
+                  left:   c.rect.x,
+                  right:  vpW - (c.rect.x + c.rect.w),
+                  bottom: vpH - (c.rect.y + c.rect.h),
+                },
+                // Same gaps converted to mm on printed A4 paper
+                gapOnPaper_mm: {
+                  top:    pxToMm(c.rect.y),
+                  left:   pxToMm(c.rect.x),
+                  right:  pxToMm(vpW - (c.rect.x + c.rect.w)),
+                  bottom: pxToMm(vpH - (c.rect.y + c.rect.h)),
+                },
+                computedMargin:  c.margin,
+                computedPadding: c.padding,
+              }));
+
+              return {
+                viewport_px: { w: vpW, h: vpH },
+                a4_px:       { w: Math.round(A4_W_PX), h: Math.round(A4_H_PX) },
+                printScale:  Math.round(printScale * 10000) / 10000,
+                note: 'gapOnPaper_mm = distance from element edge to paper edge in mm at zero CDP margins',
+                containers: containersPaper,
+              };
+            }).catch(e => ({ error: e.message }));
+
+            this.logger.info({
+              marginTrace: {
+                viewport_px: marginTrace.viewport_px,
+                a4_px: marginTrace.a4_px,
+                printScale: marginTrace.printScale,
+                containers: (marginTrace.containers || []).map(c => ({
+                  sel: c.sel,
+                  rect: c.rect_screen_px,
+                  gapOnPaper_mm: c.gapOnPaper_mm,
+                })),
+              },
+            }, 'margin-trace: full data');
+            // ── End margin trace ──────────────────────────────────────────────────
+
+            await randomDelay(1500, 2500);
+
+            this.logger.info('downloadBoardingPass: printing boarding pass page to PDF');
+            const pdfData = await bpClient.send('Page.printToPDF', {
+              printBackground: true,
+              format: 'A4',
+              marginTop: 0.197,        // 5mm — matches IndiGo manual print margins
+              marginBottom: 0.197,
+              marginLeft: 0.197,
+              marginRight: 0.197,
+              // false → Chrome scales content to fill the A4 paper, matching what
+              // Chrome's native print dialog does. true would honour IndiGo's CSS
+              // @page declaration (smaller size + margins) → ~14% smaller output.
+              preferCSSPageSize: false,
+              scale: 1,
+            });
+
+            if (pdfData && pdfData.data && pdfData.data.length > 200) {
+              const fileName = `boarding-pass-${Date.now()}.pdf`;
+              const filePath = path.join(outputDir, fileName);
+              fs.writeFileSync(filePath, Buffer.from(pdfData.data, 'base64'));
+              this.logger.info({ filePath }, 'downloadBoardingPass: boarding pass PDF saved (external CSS)');
+              if (bpClient) await bpClient.detach().catch(() => {});
+              await bpPage.close();
+              return filePath;
+            }
+          }
+        } catch (e) {
+          this.logger.warn({ err: e.message }, 'downloadBoardingPass: iframe-content PDF failed — falling back');
+          if (bpClient) await bpClient.detach().catch(() => {});
+          if (bpPage) await bpPage.close().catch(() => {});
+        }
+      }
+
+      // --- AKAMAI BLOCK: extract boarding pass HTML → new tab in same browser → CDP printToPDF ---
+      // When Akamai blocks iframe injection, print.html still has the boarding pass markup.
+      // Open a new tab in the existing puppeteer-real-browser Chrome instance, load the extracted
+      // HTML there, and print it via CDP — same technique used for the iframe path above.
+      this.logger.info('downloadBoardingPass: Akamai-block path — extracting boarding pass HTML for new-tab render');
+      let akamaiBypassPage = null;
+      let abClient = null;
+      try {
+        const bpSectionSelectors = [
+          '[class*="boarding-pass-card"]',
+          '[class*="boarding-pass-container"]',
+          '[class*="boardingPass"]:not(nav):not(header)',
+          '[class*="bp-card"]',
+          '[class*="print-section"]',
+          '[class*="print-container"]',
+          // Never use 'main' — it captures 250kb+ of ads and nav along with the boarding pass
+        ];
+
+        let bpHtml = null;
+        for (const sel of bpSectionSelectors) {
+          const el = await page.$(sel).catch(() => null);
+          if (!el) continue;
+          const html = await page.evaluate(e => e.outerHTML, el).catch(() => null);
+          if (html && html.length > 500) {
+            bpHtml = html;
+            this.logger.info({ selector: sel, htmlLen: html.length }, 'downloadBoardingPass: boarding pass section extracted from print.html');
+            break;
+          }
+        }
+
+        if (!bpHtml) {
+          // Strip ads/nav/footer before falling back to full-page HTML to keep the PDF clean
+          bpHtml = await page.evaluate(() => {
+            const clone = document.documentElement.cloneNode(true);
+            const adSelectors = [
+              'header', 'footer', 'nav',
+              '[class*="header"]', '[class*="footer"]', '[class*="navbar"]',
+              '[class*="banner"]', '[class*="advertisement"]', '[class*="promo"]',
+              '[class*="cab"]', '[class*="upsell"]', '[class*="offer"]',
+              '[class*="chatbot"]', '[class*="chat-"]', '[class*="whatsapp"]',
+              'script', 'noscript', 'style[data-emotion]',
+              '[class*="overlay"]', '[class*="modal"]', '[class*="popup"]',
+            ];
+            adSelectors.forEach(sel => {
+              clone.querySelectorAll(sel).forEach(el => el.remove());
+            });
+            return clone.outerHTML;
+          }).catch(() => null);
+          this.logger.info({ htmlLen: bpHtml?.length || 0 }, 'downloadBoardingPass: using stripped full-page HTML for new-tab render');
+        }
+
+        if (bpHtml) {
+          // Only two rules — do NOT override ::before/::after font-family.
+          // IndiGo's icon font renders the → arrow via PUA codepoints; replacing it
+          // with any system font causes the arrow to show as □.
+          const cssfix = `<style>
+  @page { margin: 0 !important; }
+  * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  body { margin: 0 !important; padding: 0 !important; }
+</style>`;
+          const isFullDoc = bpHtml.trimStart().startsWith('<!') || bpHtml.trimStart().startsWith('<html');
+          // base href goes early (after <head>) so resources resolve; cssfix goes before </head> so it wins cascade
+          let htmlWithBase = isFullDoc
+            ? bpHtml
+                .replace(/<head([^>]*)>/i, m => `${m}<base href="https://www.goindigo.in/">`)
+                .replace(/<\/head>/i, `${cssfix}</head>`)
+            : `<!DOCTYPE html><html><head><base href="https://www.goindigo.in/">${cssfix}</head><body>${bpHtml}</body></html>`;
+
+          akamaiBypassPage = await this.browser.newPage();
+          // No fixed viewport — inherit browser window (1920px+) so desktop CSS applies,
+          // same as manual print from the maximized Chrome window.
+          abClient = await akamaiBypassPage.createCDPSession();
+
+          // Same origin fix as the primary path — navigate to goindigo.in first.
+          await akamaiBypassPage.goto('https://www.goindigo.in/', { waitUntil: 'domcontentloaded', timeout: 20000 })
+            .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass (akamai-path): origin-nav warning (non-fatal)'));
+
+          this.logger.info('downloadBoardingPass: loading extracted HTML in new tab');
+          await akamaiBypassPage.setContent(htmlWithBase, { waitUntil: 'networkidle2', timeout: 30000 });
+
+          await akamaiBypassPage.evaluate(() => Promise.allSettled([
             document.fonts.load('1em Poppins-Regular'),
             document.fonts.load('1em Poppins-SemiBold'),
             document.fonts.load('1em Poppins-Medium'),
@@ -1616,438 +2082,130 @@ class IndigoAirline extends BaseAirline {
             document.fonts.load('1em BauhausStd-Medium'),
             document.fonts.load('1em indigo-icons'),
           ])).catch(() => {});
+          await akamaiBypassPage.evaluate(() => document.fonts.ready).catch(() => {});
 
-          // Wait for all font loading to settle
-          await bpPage.evaluate(() => document.fonts.ready).catch(() => {});
-
-          // ── PDF diagnostics ──────────────────────────────────────────────────
-          // Captures the exact browser state at print time so we can compare
-          // font-family / font-size / font-weight / alignment against the manual PDF.
-          // Full structured data lands in run.json (pino/file, no truncation).
-          // Summary lines go to console for quick eyeballing.
-          const pdfDiag = await bpPage.evaluate(() => {
-            // ── 1. Stylesheets ────────────────────────────────────────────────
+          // ── PDF diagnostics (Akamai bypass path) ─────────────────────────────
+          const abDiag = await akamaiBypassPage.evaluate(() => {
             const sheets = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map(link => {
-              let status = 'NOT_LOADED';
-              let ruleCount = 0;
+              let status = 'NOT_LOADED', ruleCount = 0;
               const sheet = link.sheet;
               if (sheet) {
                 try { ruleCount = sheet.cssRules?.length || 0; status = 'SAME_ORIGIN'; }
-                catch (_) { status = 'CROSS_ORIGIN_LOADED'; } // CORS blocks JS read but browser applies styles
+                catch (_) { status = 'CROSS_ORIGIN_LOADED'; }
               }
               return { href: link.href || link.getAttribute('href') || '(no href)', status, ruleCount };
             });
-
-            // ── 2. Inline <style> blocks ──────────────────────────────────────
-            const inlineStyles = Array.from(document.querySelectorAll('style')).map((s, i) => {
-              let rules = 0;
-              try { rules = s.sheet?.cssRules?.length || 0; } catch (_) {}
-              return { i, rules, snip: s.textContent?.trim().replace(/\s+/g, ' ').slice(0, 120) };
-            });
-
-            // ── 3. Font-face loading ──────────────────────────────────────────
             const fonts = [];
-            document.fonts.forEach(f => {
-              fonts.push({ family: f.family, weight: f.weight, style: f.style, status: f.status });
-            });
-
-            // ── 4. Key element computed styles ────────────────────────────────
+            document.fonts.forEach(f => fonts.push({ family: f.family, weight: f.weight, style: f.style, status: f.status }));
             const elInfo = (sel) => {
               let el = null;
-              try { el = document.querySelector(sel); } catch (_) { return { found: false, err: 'bad selector' }; }
+              try { el = document.querySelector(sel); } catch (_) { return { found: false }; }
               if (!el) return { found: false };
               const cs = window.getComputedStyle(el);
               const rect = el.getBoundingClientRect();
               return {
-                found: true,
-                tag: el.tagName,
+                found: true, tag: el.tagName,
                 cls: String(el.className || '').slice(0, 80),
                 text: (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60),
-                fontFamily:    cs.fontFamily,
-                fontSize:      cs.fontSize,
-                fontWeight:    cs.fontWeight,
-                lineHeight:    cs.lineHeight,
-                letterSpacing: cs.letterSpacing,
-                textTransform: cs.textTransform,
-                textAlign:     cs.textAlign,
-                color:         cs.color,
+                fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight,
+                lineHeight: cs.lineHeight, textTransform: cs.textTransform,
+                textAlign: cs.textAlign, color: cs.color,
                 rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
               };
             };
-
             const targets = [
-              ['body',           'body'],
-              ['h1',             'h1'],
-              ['h2',             'h2'],
-              ['h3',             'h3'],
-              ['passenger-name', '[class*="passenger"][class*="name"],[class*="passengerName"],[class*="passenger-name"]'],
-              ['pnr',            '[class*="pnr"],[class*="booking-ref"],[class*="bookingRef"],[class*="reference"]'],
-              ['origin-city',    '[class*="origin"][class*="city"],[class*="originCity"],[class*="from-city"],[class*="fromCity"]'],
-              ['dest-city',      '[class*="dest"][class*="city"],[class*="destCity"],[class*="to-city"],[class*="toCity"]'],
-              ['iata-code',      '[class*="iata"],[class*="airport-code"],[class*="airportCode"]'],
-              ['flight-number',  '[class*="flight-number"],[class*="flightNumber"],[class*="flight-no"],[class*="flightNo"]'],
-              ['dep-time',       '[class*="departure-time"],[class*="departureTime"],[class*="dep-time"],[class*="depTime"]'],
-              ['arr-time',       '[class*="arrival-time"],[class*="arrivalTime"],[class*="arr-time"],[class*="arrTime"]'],
-              ['seat',           '[class*="seat-number"],[class*="seatNumber"],[class*="seat-no"],[class*="seat-num"]'],
-              ['cabin-class',    '[class*="cabin-class"],[class*="cabinClass"],[class*="travel-class"],[class*="classType"]'],
-              ['terminal',       '[class*="terminal"]'],
-              ['gate',           '[class*="gate"]'],
-              ['barcode',        '[class*="barcode"],canvas'],
-              ['baggage',        '[class*="baggage"],[class*="luggage"]'],
-              ['first-span',     'span:first-of-type'],
+              ['body','body'],['h1','h1'],['h2','h2'],
+              ['passenger-name','[class*="passenger"][class*="name"],[class*="passengerName"],[class*="passenger-name"]'],
+              ['pnr','[class*="pnr"],[class*="booking-ref"],[class*="bookingRef"]'],
+              ['origin-city','[class*="origin"][class*="city"],[class*="originCity"],[class*="from-city"]'],
+              ['dest-city','[class*="dest"][class*="city"],[class*="destCity"],[class*="to-city"]'],
+              ['iata-code','[class*="iata"],[class*="airport-code"],[class*="airportCode"]'],
+              ['flight-number','[class*="flight-number"],[class*="flightNumber"],[class*="flightNo"]'],
+              ['dep-time','[class*="departure-time"],[class*="departureTime"],[class*="dep-time"]'],
+              ['arr-time','[class*="arrival-time"],[class*="arrivalTime"],[class*="arr-time"]'],
+              ['seat','[class*="seat-number"],[class*="seatNumber"],[class*="seat-no"]'],
+              ['barcode','[class*="barcode"],canvas'],
             ];
             const elements = {};
             for (const [label, sel] of targets) elements[label] = elInfo(sel);
-
-            // ── 5. @page rule text (inline sheets only, CORS sheets inaccessible) ─
             const pageRules = [];
             document.querySelectorAll('style').forEach(s => {
-              try {
-                for (const r of (s.sheet?.cssRules || [])) {
-                  if (r.type === CSSRule.PAGE_RULE) pageRules.push(r.cssText.slice(0, 200));
-                }
-              } catch (_) {}
+              try { for (const r of (s.sheet?.cssRules||[])) { if (r.type===CSSRule.PAGE_RULE) pageRules.push(r.cssText.slice(0,200)); } } catch(_) {}
             });
-
-            // ── 6. Viewport / body layout ─────────────────────────────────────
             return {
               viewport: { w: window.innerWidth, h: window.innerHeight },
-              body: { offsetW: document.body.offsetWidth, scrollW: document.body.scrollWidth, clientW: document.body.clientWidth },
-              sheets, inlineStyles, fonts, elements, pageRules,
+              body: { offsetW: document.body.offsetWidth, scrollW: document.body.scrollWidth },
+              sheets, fonts, elements, pageRules,
             };
           }).catch(e => ({ error: e.message }));
 
-          // Log condensed diagnostics — sheets and inlineStyles omitted (too verbose)
-          this.logger.info({
-            pdfDiag: {
-              viewport: pdfDiag.viewport,
-              body: pdfDiag.body,
-              fonts: pdfDiag.fonts,
-              elements: pdfDiag.elements,
-              pageRules: pdfDiag.pageRules,
-            },
-          }, 'pdf-diagnostics: full pre-print browser state');
-
-          // Warn only if fonts failed to load — that's the only actionable outcome
-          const errorFonts = (pdfDiag.fonts || []).filter(f => f.status === 'error');
-          if (errorFonts.length > 0) {
-            this.logger.warn({ errorFamilies: [...new Set(errorFonts.map(f => f.family))] }, 'pdf-diagnostics: font load errors — fallback font will render in PDF');
+          this.logger.info({ pdfDiag: abDiag }, 'pdf-diagnostics (akamai-path): full pre-print browser state');
+          const abLoadedFonts   = (abDiag.fonts||[]).filter(f=>f.status==='loaded');
+          const abErrorFonts    = (abDiag.fonts||[]).filter(f=>f.status==='error');
+          const abUnloadedFonts = (abDiag.fonts||[]).filter(f=>f.status==='unloaded');
+          const abFailedSheets  = (abDiag.sheets||[]).filter(s=>s.status==='NOT_LOADED');
+          this.logger.info(
+            { sheetsLoaded: (abDiag.sheets||[]).length - abFailedSheets.length, sheetsFailed: abFailedSheets.length,
+              failedHrefs: abFailedSheets.map(s=>s.href),
+              fontsLoaded: abLoadedFonts.length, fontsError: abErrorFonts.length, fontsUnloaded: abUnloadedFonts.length,
+              loadedFamilies:   [...new Set(abLoadedFonts.map(f=>f.family))],
+              errorFamilies:    [...new Set(abErrorFonts.map(f=>f.family))],
+              unloadedFamilies: [...new Set(abUnloadedFonts.map(f=>f.family))],
+              viewport: abDiag.viewport, body: abDiag.body, pageRules: abDiag.pageRules },
+            'pdf-diagnostics (akamai-path): summary'
+          );
+          if (abErrorFonts.length > 0) {
+            this.logger.warn({ abErrorFonts }, 'pdf-diagnostics (akamai-path): FONTS FAILED (error) — fallback font will render in PDF');
           }
+          for (const [label, info] of Object.entries(abDiag.elements||{})) {
+            if (!info || !info.found) continue;
+            this.logger.info(
+              { el: label, fontSize: info.fontSize, fontWeight: info.fontWeight, fontFamily: info.fontFamily, textAlign: info.textAlign, rect: info.rect, text: info.text },
+              `pdf-diagnostics (akamai-path) element: ${label}`
+            );
+          }
+          // ── End diagnostics ───────────────────────────────────────────────────
 
-          // ── MARGIN TRACE ─────────────────────────────────────────────────────
-          // Captures exact margin/padding on every boarding pass container so we
-          // can compute the on-paper whitespace and compare to the manual PDF.
-          const marginTrace = await bpPage.evaluate(() => {
-            const A4_W_PX = 793.7;   // A4 at 96dpi (8.27in × 96)
-            const A4_H_PX = 1122.5;  // A4 at 96dpi (11.69in × 96)
+          await randomDelay(1200, 2000);
 
-            const traceEl = (sel) => {
-              let el;
-              try { el = document.querySelector(sel); } catch (_) { return null; }
-              if (!el) return null;
-              const cs  = window.getComputedStyle(el);
-              const rect = el.getBoundingClientRect();
-              return {
-                sel,
-                tag: el.tagName,
-                cls: String(el.className || '').slice(0, 80),
-                // bounding rect in screen pixels
-                rect: { x: Math.round(rect.left), y: Math.round(rect.top),
-                        w: Math.round(rect.width), h: Math.round(rect.height) },
-                // computed box model (screen pixels)
-                margin:  { top: cs.marginTop,    right: cs.marginRight,
-                           bottom: cs.marginBottom, left: cs.marginLeft },
-                padding: { top: cs.paddingTop,   right: cs.paddingRight,
-                           bottom: cs.paddingBottom, left: cs.paddingLeft },
-                border:  { top: cs.borderTopWidth, right: cs.borderRightWidth,
-                           bottom: cs.borderBottomWidth, left: cs.borderLeftWidth },
-              };
-            };
-
-            // Candidates for the outermost boarding pass wrapper
-            const containerSelectors = [
-              'body',
-              '[class*="boarding-pass-wrapper"]',
-              '[class*="boarding-pass-container"]',
-              '[class*="boarding-pass-card"]',
-              '[class*="boardingPass"]:not(nav):not(header)',
-              '[class*="print-container"]',
-              '[class*="bp-container"]',
-              '[class*="checkin-boarding"]',
-              // first direct child of body that is a div
-              'body > div:first-child',
-              'body > div:nth-child(2)',
-            ];
-
-            const containers = containerSelectors
-              .map(sel => traceEl(sel))
-              .filter(Boolean);
-
-            // Viewport and page dimensions
-            const vpW = window.innerWidth;
-            const vpH = window.innerHeight;
-            // Scale factor when printing at zero paper margins to A4
-            const scaleX = A4_W_PX / vpW;
-            const scaleY = A4_H_PX / vpH;
-            const printScale = Math.min(scaleX, scaleY); // Chrome uses min to preserve aspect
-
-            // Derive on-paper margins (mm) for each container
-            // 1px at 96dpi = 0.2646mm; after scaling, 1px_screen → printScale px_paper
-            const pxToMm = px => parseFloat((parseFloat(px) * printScale * 0.2646).toFixed(2));
-
-            const containersPaper = containers.map(c => ({
-              sel: c.sel,
-              tag: c.tag,
-              cls: c.cls,
-              rect_screen_px: c.rect,
-              // Gap between element edge and body edge (screen pixels)
-              gapFromBody: {
-                top:    c.rect.y,
-                left:   c.rect.x,
-                right:  vpW - (c.rect.x + c.rect.w),
-                bottom: vpH - (c.rect.y + c.rect.h),
-              },
-              // Same gaps converted to mm on printed A4 paper
-              gapOnPaper_mm: {
-                top:    pxToMm(c.rect.y),
-                left:   pxToMm(c.rect.x),
-                right:  pxToMm(vpW - (c.rect.x + c.rect.w)),
-                bottom: pxToMm(vpH - (c.rect.y + c.rect.h)),
-              },
-              computedMargin:  c.margin,
-              computedPadding: c.padding,
-            }));
-
-            return {
-              viewport_px: { w: vpW, h: vpH },
-              a4_px:       { w: Math.round(A4_W_PX), h: Math.round(A4_H_PX) },
-              printScale:  Math.round(printScale * 10000) / 10000,
-              note: 'gapOnPaper_mm = distance from element edge to paper edge in mm at zero CDP margins',
-              containers: containersPaper,
-            };
-          }).catch(e => ({ error: e.message }));
-
-          this.logger.info({
-            marginTrace: {
-              viewport_px: marginTrace.viewport_px,
-              a4_px: marginTrace.a4_px,
-              printScale: marginTrace.printScale,
-              containers: (marginTrace.containers || []).map(c => ({
-                sel: c.sel,
-                rect: c.rect_screen_px,
-                gapOnPaper_mm: c.gapOnPaper_mm,
-              })),
-            },
-          }, 'margin-trace: full data');
-          // ── End margin trace ──────────────────────────────────────────────────
-
-          await randomDelay(1500, 2500);
-
-          this.logger.info('downloadBoardingPass: printing boarding pass page to PDF');
-          const pdfData = await bpClient.send('Page.printToPDF', {
+          this.logger.info('downloadBoardingPass: CDP printToPDF on extracted boarding pass HTML');
+          const pdfData = await abClient.send('Page.printToPDF', {
             printBackground: true,
             format: 'A4',
-            marginTop: 0.197,        // 5mm — matches IndiGo manual print margins
+            marginTop: 0.197,      // 5mm — matches Chrome's default print margin
             marginBottom: 0.197,
             marginLeft: 0.197,
             marginRight: 0.197,
-            // false → Chrome scales content to fill the A4 paper, matching what
-            // Chrome's native print dialog does. true would honour IndiGo's CSS
-            // @page declaration (smaller size + margins) → ~14% smaller output.
             preferCSSPageSize: false,
             scale: 1,
           });
+
+          await akamaiBypassPage.close();
+          akamaiBypassPage = null;
 
           if (pdfData && pdfData.data && pdfData.data.length > 200) {
             const fileName = `boarding-pass-${Date.now()}.pdf`;
             const filePath = path.join(outputDir, fileName);
             fs.writeFileSync(filePath, Buffer.from(pdfData.data, 'base64'));
-            this.logger.info({ filePath }, 'downloadBoardingPass: boarding pass PDF saved (external CSS)');
-            await bpPage.close();
+            this.logger.info({ filePath }, 'downloadBoardingPass: clean PDF saved from extracted page HTML (Akamai-block path)');
+            if (abClient) await abClient.detach().catch(() => {});
             return filePath;
           }
+          this.logger.warn('downloadBoardingPass: new-tab PDF was empty — falling back');
         }
       } catch (e) {
-        this.logger.warn({ err: e.message }, 'downloadBoardingPass: iframe-content PDF failed — falling back');
-        if (bpPage) await bpPage.close().catch(() => {});
-      }
-    }
-
-    // --- AKAMAI BLOCK: extract boarding pass HTML → new tab in same browser → CDP printToPDF ---
-    // When Akamai blocks iframe injection, print.html still has the boarding pass markup.
-    // Open a new tab in the existing puppeteer-real-browser Chrome instance, load the extracted
-    // HTML there, and print it via CDP — same technique used for the iframe path above.
-    this.logger.info('downloadBoardingPass: Akamai-block path — extracting boarding pass HTML for new-tab render');
-    let akamaiBypassPage = null;
-    try {
-      const bpSectionSelectors = [
-        '[class*="boarding-pass-card"]',
-        '[class*="boarding-pass-container"]',
-        '[class*="boardingPass"]:not(nav):not(header)',
-        '[class*="bp-card"]',
-        '[class*="print-section"]',
-        '[class*="print-container"]',
-        // Never use 'main' — it captures 250kb+ of ads and nav along with the boarding pass
-      ];
-
-      let bpHtml = null;
-      for (const sel of bpSectionSelectors) {
-        const el = await page.$(sel).catch(() => null);
-        if (!el) continue;
-        const html = await page.evaluate(e => e.outerHTML, el).catch(() => null);
-        if (html && html.length > 500) {
-          bpHtml = html;
-          this.logger.info({ selector: sel, htmlLen: html.length }, 'downloadBoardingPass: boarding pass section extracted from print.html');
-          break;
-        }
+        this.logger.warn({ err: e.message }, 'downloadBoardingPass: new-tab HTML render failed — falling back');
+        if (abClient) await abClient.detach().catch(() => {});
+        if (akamaiBypassPage) await akamaiBypassPage.close().catch(() => {});
+        akamaiBypassPage = null;
       }
 
-      if (!bpHtml) {
-        // Strip ads/nav/footer before falling back to full-page HTML to keep the PDF clean
-        bpHtml = await page.evaluate(() => {
-          const clone = document.documentElement.cloneNode(true);
-          const adSelectors = [
-            'header', 'footer', 'nav',
-            '[class*="header"]', '[class*="footer"]', '[class*="navbar"]',
-            '[class*="banner"]', '[class*="advertisement"]', '[class*="promo"]',
-            '[class*="cab"]', '[class*="upsell"]', '[class*="offer"]',
-            '[class*="chatbot"]', '[class*="chat-"]', '[class*="whatsapp"]',
-            'script', 'noscript', 'style[data-emotion]',
-            '[class*="overlay"]', '[class*="modal"]', '[class*="popup"]',
-          ];
-          adSelectors.forEach(sel => {
-            clone.querySelectorAll(sel).forEach(el => el.remove());
-          });
-          return clone.outerHTML;
-        }).catch(() => null);
-        this.logger.info({ htmlLen: bpHtml?.length || 0 }, 'downloadBoardingPass: using stripped full-page HTML for new-tab render');
-      }
-
-      if (bpHtml) {
-        // Only two rules — do NOT override ::before/::after font-family.
-        // IndiGo's icon font renders the → arrow via PUA codepoints; replacing it
-        // with any system font causes the arrow to show as □.
-        const cssfix = `<style>
-  @page { margin: 0 !important; }
-  * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-  body { margin: 0 !important; padding: 0 !important; }
-</style>`;
-        const isFullDoc = bpHtml.trimStart().startsWith('<!') || bpHtml.trimStart().startsWith('<html');
-        // base href goes early (after <head>) so resources resolve; cssfix goes before </head> so it wins cascade
-        let htmlWithBase = isFullDoc
-          ? bpHtml
-              .replace(/<head([^>]*)>/i, m => `${m}<base href="https://www.goindigo.in/">`)
-              .replace(/<\/head>/i, `${cssfix}</head>`)
-          : `<!DOCTYPE html><html><head><base href="https://www.goindigo.in/">${cssfix}</head><body>${bpHtml}</body></html>`;
-
-        akamaiBypassPage = await this.browser.newPage();
-        // No fixed viewport — inherit browser window (1920px+) so desktop CSS applies,
-        // same as manual print from the maximized Chrome window.
-        const abClient = await akamaiBypassPage.createCDPSession();
-
-        // Same origin fix as the primary path — navigate to goindigo.in first.
-        await akamaiBypassPage.goto('https://www.goindigo.in/', { waitUntil: 'domcontentloaded', timeout: 20000 })
-          .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass (akamai-path): origin-nav warning (non-fatal)'));
-
-        this.logger.info('downloadBoardingPass: loading extracted HTML in new tab');
-        await akamaiBypassPage.setContent(htmlWithBase, { waitUntil: 'networkidle2', timeout: 30000 });
-
-        await akamaiBypassPage.evaluate(() => Promise.allSettled([
-          document.fonts.load('1em Poppins-Regular'),
-          document.fonts.load('1em Poppins-SemiBold'),
-          document.fonts.load('1em Poppins-Medium'),
-          document.fonts.load('1em Poppins-Light'),
-          document.fonts.load('1em BauhausStd-Medium'),
-          document.fonts.load('1em indigo-icons'),
-        ])).catch(() => {});
-        await akamaiBypassPage.evaluate(() => document.fonts.ready).catch(() => {});
-
-        // ── PDF diagnostics (Akamai bypass path) ─────────────────────────────
-        const abDiag = await akamaiBypassPage.evaluate(() => {
-          const sheets = Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map(link => {
-            let status = 'NOT_LOADED', ruleCount = 0;
-            const sheet = link.sheet;
-            if (sheet) {
-              try { ruleCount = sheet.cssRules?.length || 0; status = 'SAME_ORIGIN'; }
-              catch (_) { status = 'CROSS_ORIGIN_LOADED'; }
-            }
-            return { href: link.href || link.getAttribute('href') || '(no href)', status, ruleCount };
-          });
-          const fonts = [];
-          document.fonts.forEach(f => fonts.push({ family: f.family, weight: f.weight, style: f.style, status: f.status }));
-          const elInfo = (sel) => {
-            let el = null;
-            try { el = document.querySelector(sel); } catch (_) { return { found: false }; }
-            if (!el) return { found: false };
-            const cs = window.getComputedStyle(el);
-            const rect = el.getBoundingClientRect();
-            return {
-              found: true, tag: el.tagName,
-              cls: String(el.className || '').slice(0, 80),
-              text: (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60),
-              fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight,
-              lineHeight: cs.lineHeight, textTransform: cs.textTransform,
-              textAlign: cs.textAlign, color: cs.color,
-              rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
-            };
-          };
-          const targets = [
-            ['body','body'],['h1','h1'],['h2','h2'],
-            ['passenger-name','[class*="passenger"][class*="name"],[class*="passengerName"],[class*="passenger-name"]'],
-            ['pnr','[class*="pnr"],[class*="booking-ref"],[class*="bookingRef"]'],
-            ['origin-city','[class*="origin"][class*="city"],[class*="originCity"],[class*="from-city"]'],
-            ['dest-city','[class*="dest"][class*="city"],[class*="destCity"],[class*="to-city"]'],
-            ['iata-code','[class*="iata"],[class*="airport-code"],[class*="airportCode"]'],
-            ['flight-number','[class*="flight-number"],[class*="flightNumber"],[class*="flightNo"]'],
-            ['dep-time','[class*="departure-time"],[class*="departureTime"],[class*="dep-time"]'],
-            ['arr-time','[class*="arrival-time"],[class*="arrivalTime"],[class*="arr-time"]'],
-            ['seat','[class*="seat-number"],[class*="seatNumber"],[class*="seat-no"]'],
-            ['barcode','[class*="barcode"],canvas'],
-          ];
-          const elements = {};
-          for (const [label, sel] of targets) elements[label] = elInfo(sel);
-          const pageRules = [];
-          document.querySelectorAll('style').forEach(s => {
-            try { for (const r of (s.sheet?.cssRules||[])) { if (r.type===CSSRule.PAGE_RULE) pageRules.push(r.cssText.slice(0,200)); } } catch(_) {}
-          });
-          return {
-            viewport: { w: window.innerWidth, h: window.innerHeight },
-            body: { offsetW: document.body.offsetWidth, scrollW: document.body.scrollWidth },
-            sheets, fonts, elements, pageRules,
-          };
-        }).catch(e => ({ error: e.message }));
-
-        this.logger.info({ pdfDiag: abDiag }, 'pdf-diagnostics (akamai-path): full pre-print browser state');
-        const abLoadedFonts   = (abDiag.fonts||[]).filter(f=>f.status==='loaded');
-        const abErrorFonts    = (abDiag.fonts||[]).filter(f=>f.status==='error');
-        const abUnloadedFonts = (abDiag.fonts||[]).filter(f=>f.status==='unloaded');
-        const abFailedSheets  = (abDiag.sheets||[]).filter(s=>s.status==='NOT_LOADED');
-        this.logger.info(
-          { sheetsLoaded: (abDiag.sheets||[]).length - abFailedSheets.length, sheetsFailed: abFailedSheets.length,
-            failedHrefs: abFailedSheets.map(s=>s.href),
-            fontsLoaded: abLoadedFonts.length, fontsError: abErrorFonts.length, fontsUnloaded: abUnloadedFonts.length,
-            loadedFamilies:   [...new Set(abLoadedFonts.map(f=>f.family))],
-            errorFamilies:    [...new Set(abErrorFonts.map(f=>f.family))],
-            unloadedFamilies: [...new Set(abUnloadedFonts.map(f=>f.family))],
-            viewport: abDiag.viewport, body: abDiag.body, pageRules: abDiag.pageRules },
-          'pdf-diagnostics (akamai-path): summary'
-        );
-        if (abErrorFonts.length > 0) {
-          this.logger.warn({ abErrorFonts }, 'pdf-diagnostics (akamai-path): FONTS FAILED (error) — fallback font will render in PDF');
-        }
-        for (const [label, info] of Object.entries(abDiag.elements||{})) {
-          if (!info || !info.found) continue;
-          this.logger.info(
-            { el: label, fontSize: info.fontSize, fontWeight: info.fontWeight, fontFamily: info.fontFamily, textAlign: info.textAlign, rect: info.rect, text: info.text },
-            `pdf-diagnostics (akamai-path) element: ${label}`
-          );
-        }
-        // ── End diagnostics ───────────────────────────────────────────────────
-
-        await randomDelay(1200, 2000);
-
-        this.logger.info('downloadBoardingPass: CDP printToPDF on extracted boarding pass HTML');
-        const pdfData = await abClient.send('Page.printToPDF', {
+      // --- Fallback: CDP Page.printToPDF on the main boarding pass page ---
+      // Chrome 112+ supports printToPDF in headful mode via raw CDP (Puppeteer blocks it, CDP doesn't).
+      this.logger.info('downloadBoardingPass: trying CDP Page.printToPDF on main boarding pass page');
+      try {
+        await randomDelay(500, 800);
+        const pdfData = await client.send('Page.printToPDF', {
           printBackground: true,
           format: 'A4',
           marginTop: 0.197,      // 5mm — matches Chrome's default print margin
@@ -2057,93 +2215,62 @@ class IndigoAirline extends BaseAirline {
           preferCSSPageSize: false,
           scale: 1,
         });
-
-        await akamaiBypassPage.close();
-        akamaiBypassPage = null;
-
         if (pdfData && pdfData.data && pdfData.data.length > 200) {
           const fileName = `boarding-pass-${Date.now()}.pdf`;
           const filePath = path.join(outputDir, fileName);
           fs.writeFileSync(filePath, Buffer.from(pdfData.data, 'base64'));
-          this.logger.info({ filePath }, 'downloadBoardingPass: clean PDF saved from extracted page HTML (Akamai-block path)');
-          return filePath;
-        }
-        this.logger.warn('downloadBoardingPass: new-tab PDF was empty — falling back');
-      }
-    } catch (e) {
-      this.logger.warn({ err: e.message }, 'downloadBoardingPass: new-tab HTML render failed — falling back');
-      if (akamaiBypassPage) await akamaiBypassPage.close().catch(() => {});
-      akamaiBypassPage = null;
-    }
-
-    // --- Fallback: CDP Page.printToPDF on the main boarding pass page ---
-    // Chrome 112+ supports printToPDF in headful mode via raw CDP (Puppeteer blocks it, CDP doesn't).
-    this.logger.info('downloadBoardingPass: trying CDP Page.printToPDF on main boarding pass page');
-    try {
-      await randomDelay(500, 800);
-      const pdfData = await client.send('Page.printToPDF', {
-        printBackground: true,
-        format: 'A4',
-        marginTop: 0.197,      // 5mm — matches Chrome's default print margin
-        marginBottom: 0.197,
-        marginLeft: 0.197,
-        marginRight: 0.197,
-        preferCSSPageSize: false,
-        scale: 1,
-      });
-      if (pdfData && pdfData.data && pdfData.data.length > 200) {
-        const fileName = `boarding-pass-${Date.now()}.pdf`;
-        const filePath = path.join(outputDir, fileName);
-        fs.writeFileSync(filePath, Buffer.from(pdfData.data, 'base64'));
-        this.logger.info({ filePath }, 'downloadBoardingPass: main boarding pass page printed to PDF via CDP');
-        return filePath;
-      }
-    } catch (e) {
-      this.logger.warn({ err: e.message }, 'downloadBoardingPass: CDP Page.printToPDF on main page failed');
-    }
-
-    // --- Fallback: save iframe HTML for manual print ---
-    if (iframeBodyLength > 100) {
-      this.logger.info('downloadBoardingPass: saving iframe HTML as file (open in browser → print → Save as PDF)');
-      try {
-        const iframeHtml = await page.evaluate(() => {
-          const iframe = document.getElementById('printWindow');
-          return iframe?.contentDocument?.documentElement?.outerHTML || '';
-        });
-        if (iframeHtml && iframeHtml.length > 100) {
-          const fileName = `boarding-pass-${Date.now()}.html`;
-          const filePath = path.join(outputDir, fileName);
-          fs.writeFileSync(filePath, iframeHtml, 'utf8');
-          this.logger.info({ filePath }, 'downloadBoardingPass: iframe HTML saved');
+          this.logger.info({ filePath }, 'downloadBoardingPass: main boarding pass page printed to PDF via CDP');
           return filePath;
         }
       } catch (e) {
-        this.logger.warn({ err: e.message }, 'downloadBoardingPass: iframe HTML extraction failed');
+        this.logger.warn({ err: e.message }, 'downloadBoardingPass: CDP Page.printToPDF on main page failed');
       }
-    }
 
-    // --- Last resort: poll outputDir for 30s in case a file does appear ---
-    this.logger.info({ outputDir }, 'downloadBoardingPass: last resort — polling for downloaded file (30s)');
-    const passFile = await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Download timed out after 30s')), 30000);
-      const poll = setInterval(() => {
+      // --- Fallback: save iframe HTML for manual print ---
+      if (iframeBodyLength > 100) {
+        this.logger.info('downloadBoardingPass: saving iframe HTML as file (open in browser → print → Save as PDF)');
         try {
-          const newFiles = fs.readdirSync(outputDir).filter(
-            f => !beforeFiles.has(f) && !f.endsWith('.crdownload') && !f.endsWith('.tmp')
-          );
-          if (newFiles.length > 0) {
-            clearInterval(poll);
-            clearTimeout(timeout);
-            const file = path.join(outputDir, newFiles[0]);
-            this.logger.info({ file }, 'downloadBoardingPass: new file detected via polling');
-            resolve(file);
+          const iframeHtml = await page.evaluate(() => {
+            const iframe = document.getElementById('printWindow');
+            return iframe?.contentDocument?.documentElement?.outerHTML || '';
+          });
+          if (iframeHtml && iframeHtml.length > 100) {
+            const fileName = `boarding-pass-${Date.now()}.html`;
+            const filePath = path.join(outputDir, fileName);
+            fs.writeFileSync(filePath, iframeHtml, 'utf8');
+            this.logger.info({ filePath }, 'downloadBoardingPass: iframe HTML saved');
+            return filePath;
           }
-        } catch (_) {}
-      }, 500);
-    });
+        } catch (e) {
+          this.logger.warn({ err: e.message }, 'downloadBoardingPass: iframe HTML extraction failed');
+        }
+      }
 
-    this.logger.info({ passFile }, 'downloadBoardingPass: file saved');
-    return passFile;
+        // --- Last resort: poll outputDir for 30s in case a file does appear ---
+        this.logger.info({ outputDir }, 'downloadBoardingPass: last resort — polling for downloaded file (30s)');
+        const passFile = await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Download timed out after 30s')), 30000);
+          const poll = setInterval(() => {
+            try {
+              const newFiles = fs.readdirSync(outputDir).filter(
+                f => !beforeFiles.has(f) && !f.endsWith('.crdownload') && !f.endsWith('.tmp')
+              );
+              if (newFiles.length > 0) {
+                clearInterval(poll);
+                clearTimeout(timeout);
+                const file = path.join(outputDir, newFiles[0]);
+                this.logger.info({ file }, 'downloadBoardingPass: new file detected via polling');
+                resolve(file);
+            }
+          } catch (_) {}
+        }, 500);
+      });
+
+      this.logger.info({ passFile }, 'downloadBoardingPass: file saved');
+      return passFile;
+    } finally {
+      if (client) await client.detach().catch(() => {});
+    }
   }
 }
 
