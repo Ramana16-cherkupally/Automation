@@ -63,6 +63,7 @@ process.on('unhandledRejection', suppressEpermLighthouse);
   console.log(`  Total bookings : ${total}`);
   console.log(`  Delay between  : ${fmt(delayMs)}`);
   console.log(`  Input file     : ${inputPath}`);
+  console.log(`  Timestamp      : ${new Date().toISOString()}`);
   console.log(`${'═'.repeat(50)}\n`);
 
   const results = [];

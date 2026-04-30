@@ -5,6 +5,7 @@ class BaseAirline {
     this.config = config;
     this.page = page || null;
     this._currentRunId = runId;  // Store runId for error screenshots
+    console.log(`[AIRLINE] Base airline initialized with runId: ${runId}`);
   }
 
   get name() {
