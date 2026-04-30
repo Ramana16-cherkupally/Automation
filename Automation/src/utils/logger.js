@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 
 function createRunLogger(runId) {
-  const logDir = path.join(process.cwd(), 'logs', runId);
+  const logDir = path.join(__dirname, '..', '..', 'logs', runId);
   fs.mkdirSync(logDir, { recursive: true });
   const logFile  = path.join(logDir, 'run.log');   // human-readable
   const jsonFile = path.join(logDir, 'run.json');  // raw JSON lines — full data, no truncation
