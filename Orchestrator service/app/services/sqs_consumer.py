@@ -1,10 +1,11 @@
 import json
 import logging
-from typing import Any, Dict, cast
+from typing import Any, Dict, List, Optional, cast
 
 from app.config import settings
 from app.services.logging import TraceLogger, flush_logs_to_s3
-from app.services.pipeline.intent_classifier import classify_intent
+from app.services.pipeline.intent_classifier import IntentClassification, classify_intent
+from app.services.zoho import associate_tag
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +16,39 @@ def _as_dict(value: Any) -> Dict[str, Any]:
 
 def _as_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+async def _tag_ticket_with_intents(
+    tl: TraceLogger,
+    ticket_id: Optional[str],
+    classification: IntentClassification,
+) -> None:
+    """Best-effort tag of a ticket with the LLM-derived intent tags. Swallows failures
+    so a Zoho hiccup never re-queues the message and re-runs the LLM call."""
+    if not ticket_id:
+        return
+    tags: List[str] = []
+    seen: set[str] = set()
+    for r in classification.results:
+        for t in r.tags:
+            if t and t not in seen:
+                seen.add(t)
+                tags.append(t)
+    if not tags:
+        return
+    try:
+        await associate_tag(ticket_id, tags)
+        tl.info(
+            step="ZOHO_TAG",
+            message="Tagged ticket with intent tags",
+            data={"ticket_id": ticket_id, "tags": tags},
+        )
+    except Exception as e:
+        tl.warning(
+            step="ZOHO_TAG",
+            message="Failed to tag ticket with intent tags",
+            data={"ticket_id": ticket_id, "tags": tags, "error": f"{type(e).__name__}: {e}"},
+        )
 
 
 def _extract_email_text(envelope: Dict[str, Any]) -> str:
@@ -107,6 +141,8 @@ async def process_message(body: str) -> None:
             return
 
         classification = await classify_intent(email_text=email_text, tl=tl)
+
+        await _tag_ticket_with_intents(tl, ticket_id, classification)
 
         # TODO: dispatch to entity-extraction step(s) keyed off classification.results
 
