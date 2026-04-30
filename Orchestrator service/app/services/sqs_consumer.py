@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional, cast
 
 from app.config import settings
 from app.services.logging import TraceLogger, flush_logs_to_s3
+from app.services.pipeline.entity_extractor import extract_entities
 from app.services.pipeline.intent_classifier import IntentClassification, classify_intent
 from app.services.zoho import associate_tag
 
@@ -144,12 +145,31 @@ async def process_message(body: str) -> None:
 
         await _tag_ticket_with_intents(tl, ticket_id, classification)
 
-        # TODO: dispatch to entity-extraction step(s) keyed off classification.results
+        # ── Step 2: per-intent entity extraction ──
+        extraction = await extract_entities(
+            classification=classification,
+            email_text=email_text,
+            tl=tl,
+        )
 
+        intent_usage = classification.usage
+        entity_usage = extraction.usage_total
+        total_usage = {
+            k: intent_usage.get(k, 0) + entity_usage.get(k, 0)
+            for k in ("inputTokens", "outputTokens", "totalTokens")
+        }
         tl.info(
-            step="PIPELINE.STEP_1_DONE",
-            message="Intent classification complete; entity extraction pending",
-            data={"intents": classification.intents},
+            step="PIPELINE.STEP_2_DONE",
+            message="Intent classification + entity extraction complete",
+            data={
+                "intents": classification.intents,
+                "entities": {r.intent: r.payload for r in extraction.results},
+                "usage": {
+                    "intent": intent_usage,
+                    "entity": entity_usage,
+                    "total": total_usage,
+                },
+            },
         )
 
         tl.finalize(outcome="SUCCESS")
