@@ -716,7 +716,8 @@ class IndigoAirline extends BaseAirline {
   // ─── VIEW BOARDING PASS / CHECK-IN CLICKER ─────────────────────────────────
   // Scans for "View Boarding Pass" or "Check-in" button on the current segment and clicks it.
   // Returns true on success, false if not found.
-  async _clickViewBoardingPass(page) {
+  async _clickViewBoardingPass(page, retryCount = 0) {
+    const maxRetries = 3;
     const selectors = [
       'button::-p-text(View Boarding Pass)',
       'a::-p-text(View Boarding Pass)',
@@ -766,7 +767,14 @@ class IndigoAirline extends BaseAirline {
         return true;
       } catch (_) {}
     }
-    this.logger.warn({ tried: selectors }, 'checkIn: no Check-in or View Boarding Pass button found');
+
+    if (retryCount < maxRetries) {
+      this.logger.info({ attempt: retryCount + 1, maxRetries }, 'checkIn: button not found — retrying immediately');
+      await randomDelay(1500, 2500);
+      return this._clickViewBoardingPass(page, retryCount + 1);
+    }
+
+    this.logger.warn({ tried: selectors, totalAttempts: retryCount + 1 }, 'checkIn: no Check-in or View Boarding Pass button found after all retries');
     return false;
   }
 
@@ -792,18 +800,18 @@ class IndigoAirline extends BaseAirline {
       throw err;
     }
 
-    // ── JOURNEY SELECTION: Determine which journey to process ────────────────
-    if (isReturnJourney) {
-      this.logger.info('checkIn: isReturnJourney=true — clicking return journey tab directly');
-      await randomDelay(1000, 2000);
-      const clickedReturn = await this._clickReturnJourney(page);
-      if (!clickedReturn) {
-        this.logger.error('checkIn: failed to click return journey tab');
-        throw new Error('checkIn: return journey tab not found');
-      }
-      await randomDelay(2000, 3500);
+    // ── JOURNEY SELECTION: Respect the command parameters ────────────────────────
+    // If ONLY return journey requested (isReturnJourney=true, isGoingJourney=false)
+    // → Click return journey tab DIRECTLY when page opens
+    // If ONLY going journey requested (isGoingJourney=true, isReturnJourney=false)
+    // → Process going journey (default)
+    // If BOTH requested → Process going first, then return
+
+    if (isReturnJourney && !isGoingJourney) {
+      // Only return journey - click tab directly
+      this.logger.info('checkIn: isReturnJourney=true (only) — clicking return journey tab when page opens');
     } else if (isGoingJourney) {
-      this.logger.info('checkIn: isGoingJourney=true — processing going journey first (default flow)');
+      this.logger.info('checkIn: isGoingJourney=true — processing going journey');
     }
 
     this.logger.info('checkIn: waiting for SPA to render booking details');
@@ -847,6 +855,21 @@ class IndigoAirline extends BaseAirline {
         (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500)
       ).catch(() => '');
       this.logger.warn({ url: page.url(), pageSnip }, 'checkIn: booking content did not appear — possible Akamai block or session issue');
+    }
+
+    // ── RETURN JOURNEY ONLY: If command is isReturnJourney=true and isGoingJourney=false ──
+    // Wait for page to open, then CHECK if return journey tab is available
+    // If available, click it. If not available, just continue (don't error)
+    if (isReturnJourney && !isGoingJourney) {
+      this.logger.info('checkIn: page loaded — checking if return journey tab is available');
+      await randomDelay(1500, 2500);
+      const clickedReturn = await this._clickReturnJourney(page);
+      if (clickedReturn) {
+        this.logger.info('checkIn: return journey tab found and clicked successfully');
+        await randomDelay(2000, 3500);
+      } else {
+        this.logger.warn('checkIn: return journey tab not available on this booking (one-way flight only) — continuing with going journey');
+      }
     }
 
     // ── STEP 1: Detect segment check-in state ────────────────────────────────
@@ -1305,25 +1328,36 @@ class IndigoAirline extends BaseAirline {
           window.__printInterceptObs = obs;
         }).catch(() => {});
 
-        // --- Click Download button ---
+        // --- Click Download button with immediate retry ---
         let clicked = false;
-        for (const sel of downloadSelectors) {
-          try {
-            await page.waitForSelector(sel, { timeout: 5000, visible: true });
-            this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button found — clicking');
-            await page.$eval(sel, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
-            await randomDelay(500, 800);
-            await this._moveToElement(page, sel);
-            await randomDelay(300, 600);
-            await page.click(sel);
-            this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button clicked OK');
-            clicked = true;
-            break;
-          } catch (_) {}
+        let buttonRetryCount = 0;
+        const maxButtonRetries = 2;
+
+        while (!clicked && buttonRetryCount <= maxButtonRetries) {
+          if (buttonRetryCount > 0) {
+            this.logger.info({ dlAttempt, buttonRetryCount }, 'downloadBoardingPass: download button not found — retrying immediately');
+            await randomDelay(1500, 2500);
+          }
+
+          for (const sel of downloadSelectors) {
+            try {
+              await page.waitForSelector(sel, { timeout: 5000, visible: true });
+              this.logger.info({ selector: sel, dlAttempt, buttonRetryCount }, 'downloadBoardingPass: download button found — clicking');
+              await page.$eval(sel, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+              await randomDelay(500, 800);
+              await this._moveToElement(page, sel);
+              await randomDelay(300, 600);
+              await page.click(sel);
+              this.logger.info({ selector: sel, dlAttempt }, 'downloadBoardingPass: download button clicked OK');
+              clicked = true;
+              break;
+            } catch (_) {}
+          }
+          buttonRetryCount++;
         }
 
         if (!clicked) {
-          this.logger.warn({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: download button not found on this attempt');
+          this.logger.warn({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS, totalButtonRetries: maxButtonRetries + 1 }, 'downloadBoardingPass: download button not found after all retries');
           if (dlAttempt < MAX_DOWNLOAD_ATTEMPTS) continue;
 
           // All download attempts exhausted — retry the full flow from the check-in form

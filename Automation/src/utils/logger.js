@@ -7,6 +7,7 @@ function createRunLogger(runId) {
   fs.mkdirSync(logDir, { recursive: true });
   const logFile  = path.join(logDir, 'run.log');   // human-readable
   const jsonFile = path.join(logDir, 'run.json');  // raw JSON lines — full data, no truncation
+  console.log(`[LOGGER] Log session initialized for runId: ${runId}`);
 
   return pino(
     { level: process.env.LOG_LEVEL || 'info' },

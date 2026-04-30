@@ -38,6 +38,8 @@ function parseArgs() {
 
 (async () => {
   const args = parseArgs();
+  console.log(`[CHECKIN] Starting check-in for PNR: ${args.pnr} on ${args.airline}`);
   const result = await runBooking(args);
+  console.log(`[CHECKIN] Check-in result: ${result.ok ? 'SUCCESS' : 'FAILED'}`);
   process.exit(result.ok ? 0 : 1);
 })();

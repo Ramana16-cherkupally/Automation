@@ -29,6 +29,7 @@ function makeRunId(airline, pnr) {
 async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false }) {
   const runId = makeRunId(airline, pnr);
   const runLog = createRunLogger(runId);
+  console.log(`[ORCHESTRATOR] Booking initiated: ${pnr} on ${airline.toUpperCase()} for ${lastName}`);
   runLog.info({ runId, airline, pnr, lastName, isGoingJourney, isReturnJourney }, 'run started');
 
   const { Module: AirlineClass, config } = loadAirline(airline);
