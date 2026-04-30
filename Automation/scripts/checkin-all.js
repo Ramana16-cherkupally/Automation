@@ -132,7 +132,7 @@ process.on('unhandledRejection', suppressEpermLighthouse);
   console.table(results);
 
   // Save summary to CSV and JSON files
-  const summaryDir = path.resolve(process.cwd(), 'data', 'batch-summaries');
+  const summaryDir = path.resolve(__dirname, '..', 'data', 'batch-summaries');
   try {
     fs.mkdirSync(summaryDir, { recursive: true });
 

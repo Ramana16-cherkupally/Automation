@@ -37,7 +37,7 @@ class BaseAirline {
     try {
       const fs = require('fs');
       const path = require('path');
-      const dir = path.join(process.cwd(), 'logs', runId);
+      const dir = path.join(__dirname, '..', '..', 'logs', runId);
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, 'failure.png');
       await this.page.screenshot({ path: file, fullPage: false });
@@ -55,7 +55,7 @@ class BaseAirline {
     try {
       const fs = require('fs');
       const path = require('path');
-      const dir = path.join(process.cwd(), 'logs', runId);
+      const dir = path.join(__dirname, '..', '..', 'logs', runId);
       fs.mkdirSync(dir, { recursive: true });
       const timestamp = new Date().toISOString().slice(11, 19).replace(/:/g, '-');
       const file = path.join(dir, `error-${errorType}-${timestamp}.png`);
