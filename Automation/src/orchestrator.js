@@ -111,7 +111,7 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
     if (isInvalidCredentialsError(err)) {
       runLog.error({ err: err.message, stage }, 'INVALID CREDENTIALS DETECTED - not retrying, tagging immediately');
       await instance._saveFailureScreenshot(runId).catch(() => {});
-      const errorInfo = tagsForError(err, { stage });
+      const errorInfo = tagsForError(err, { stage, airline });
 
       if (ticketId) {
         try {
@@ -129,12 +129,12 @@ async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter, i
     await notifyFailure({ airline, pnr, error: err });
 
     if (ticketId) {
-      const tags = tagsForError(err, { stage });
+      const errorInfo = tagsForError(err, { stage, isAfterRetry: true, airline });
       try {
-        await associateTag(ticketId, tags);
-        runLog.info({ ticketId, tags }, 'Zoho Desk ticket tagged with failure reason');
+        await associateTag(ticketId, errorInfo.tags);
+        runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason, retryCount, maxRetries }, 'Zoho Desk ticket tagged (after retry attempts exhausted)');
       } catch (tagErr) {
-        runLog.warn({ ticketId, tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
+        runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
       }
     } else {
       runLog.info('no ticketId provided — skipping Zoho Desk tag association');

@@ -412,13 +412,20 @@ class IndigoAirline extends BaseAirline {
       } catch (err) {
         const isErrorPopup = err.message && err.message.includes('error popup');
         const isSessionExpired = err.message && (err.message.includes('session') || err.message.includes('Session'));
+        const isInvalidCredentials = err.message && /incorrect|invalid.*detail|verify your booking|error in fetching pnr|pnr.*not found/i.test(err.message);
 
         this.logger.error({
           attempt,
           maxAttempts: MAX_ATTEMPTS,
           err: err.message,
-          errorType: isErrorPopup ? 'popup' : isSessionExpired ? 'session' : 'other',
+          errorType: isErrorPopup ? 'popup' : isSessionExpired ? 'session' : isInvalidCredentials ? 'invalid-credentials' : 'other',
         }, 'findBooking: attempt failed');
+
+        // 🔴 INVALID CREDENTIALS: Fail immediately, no retry
+        if (isInvalidCredentials) {
+          this.logger.error({ pnr, attempt, reason: 'Invalid credentials detected' }, 'findBooking: invalid credentials - not retrying');
+          throw err;
+        }
 
         if (attempt >= MAX_ATTEMPTS) {
           this.logger.error({ pnr, lastAttempt: attempt }, 'findBooking: max attempts exhausted');
@@ -445,24 +452,34 @@ class IndigoAirline extends BaseAirline {
     }
   }
 
-  async findAndType(selectors, value, label) {
-    this.logger.info({ label, total: selectors.length }, 'selector-scan: findAndType start');
-    for (let i = 0; i < selectors.length; i++) {
-      const sel = selectors[i];
-      this.logger.info({ label, index: i + 1, total: selectors.length, selector: sel }, 'selector-scan: trying');
-      const el = await this.page.$(sel).catch(() => null);
-      if (el) {
-        this.logger.info({ label, selector: sel }, 'selector-scan: FOUND — filling');
-        await this._humanClick(el);
-        await this._humanType(value);
-        this.logger.info({ label, selector: sel }, 'selector-scan: filled OK');
-        return;
+  async findAndType(selectors, value, label, attempt = 1) {
+    const MAX_ATTEMPTS = 3;
+    this.logger.info({ label, total: selectors.length, attempt, maxAttempts: MAX_ATTEMPTS }, 'selector-scan: findAndType start');
+    try {
+      for (let i = 0; i < selectors.length; i++) {
+        const sel = selectors[i];
+        this.logger.info({ label, index: i + 1, total: selectors.length, selector: sel }, 'selector-scan: trying');
+        const el = await this.page.$(sel).catch(() => null);
+        if (el) {
+          this.logger.info({ label, selector: sel }, 'selector-scan: FOUND — filling');
+          await this._humanClick(el);
+          await this._humanType(value);
+          this.logger.info({ label, selector: sel }, 'selector-scan: filled OK');
+          return;
+        }
+        this.logger.info({ label, selector: sel }, 'selector-scan: not found, trying next');
       }
-      this.logger.info({ label, selector: sel }, 'selector-scan: not found, trying next');
+      const err = new Error(`Could not locate ${label}. Tried: ${selectors.join(' | ')}`);
+      this.logger.error({ label, tried: selectors }, 'selector-scan: all selectors failed');
+      throw err;
+    } catch (err) {
+      if (attempt < MAX_ATTEMPTS) {
+        this.logger.warn({ label, attempt, maxAttempts: MAX_ATTEMPTS, err: err.message }, `findAndType: retrying (${attempt}/${MAX_ATTEMPTS})`);
+        await new Promise(r => setTimeout(r, 1000));
+        return this.findAndType(selectors, value, label, attempt + 1);
+      }
+      throw err;
     }
-    const err = new Error(`Could not locate ${label}. Tried: ${selectors.join(' | ')}`);
-    this.logger.error({ label, tried: selectors }, 'selector-scan: all selectors failed');
-    throw err;
   }
 
   async clickFirst(selectors, label) {
@@ -503,30 +520,40 @@ class IndigoAirline extends BaseAirline {
 
   // Dismiss add-on / upsell modals IndiGo shows after clicking View Boarding Pass.
   // Only clicks explicit rejection buttons — never Continue / Add / Buy.
-  async _dismissAddonModals(page) {
-    const dismissSelectors = [
-      'button::-p-text(No Thanks)',
-      'button::-p-text(No, Thanks)',
-      'a::-p-text(No Thanks)',
-      'button::-p-text(Skip)',
-      'a::-p-text(Skip)',
-      '[aria-label="Close"]',
-      '[aria-label="close"]',
-      'button[class*="close"]',
-      '[class*="modal"] [class*="close"]',
-      '[class*="popup"] [class*="close"]',
-      '[class*="overlay"] [class*="close"]',
-    ];
-    for (const sel of dismissSelectors) {
-      const el = await page.$(sel).catch(() => null);
-      if (el) {
-        this.logger.info({ selector: sel }, '_dismissAddonModals: closing add-on modal/offer');
-        await el.click().catch(() => {});
-        await new Promise(r => setTimeout(r, 700 + Math.random() * 400));
-        return;
+  async _dismissAddonModals(page, attempt = 1) {
+    const MAX_ATTEMPTS = 3;
+    try {
+      const dismissSelectors = [
+        'button::-p-text(No Thanks)',
+        'button::-p-text(No, Thanks)',
+        'a::-p-text(No Thanks)',
+        'button::-p-text(Skip)',
+        'a::-p-text(Skip)',
+        '[aria-label="Close"]',
+        '[aria-label="close"]',
+        'button[class*="close"]',
+        '[class*="modal"] [class*="close"]',
+        '[class*="popup"] [class*="close"]',
+        '[class*="overlay"] [class*="close"]',
+      ];
+      for (const sel of dismissSelectors) {
+        const el = await page.$(sel).catch(() => null);
+        if (el) {
+          this.logger.info({ selector: sel }, '_dismissAddonModals: closing add-on modal/offer');
+          await el.click().catch(() => {});
+          await new Promise(r => setTimeout(r, 700 + Math.random() * 400));
+          return;
+        }
       }
+      this.logger.info('_dismissAddonModals: no add-on modal detected');
+    } catch (err) {
+      if (attempt < MAX_ATTEMPTS) {
+        this.logger.warn({ attempt, maxAttempts: MAX_ATTEMPTS, err: err.message }, `_dismissAddonModals: retrying (${attempt}/${MAX_ATTEMPTS})`);
+        await new Promise(r => setTimeout(r, 1000));
+        return this._dismissAddonModals(page, attempt + 1);
+      }
+      this.logger.error({ err: err.message }, '_dismissAddonModals: failed after all retries (non-fatal)');
     }
-    this.logger.info('_dismissAddonModals: no add-on modal detected');
   }
 
   // After scrollIntoView repositions an element, reads its live viewport coordinates
@@ -566,7 +593,8 @@ class IndigoAirline extends BaseAirline {
 
   // Detects the current visible segment's check-in state using element classes,
   // not full body text, so the active tab always drives the result.
-  async _detectSegmentState(page, label) {
+  async _detectSegmentState(page, label, attempt = 1) {
+    const MAX_ATTEMPTS = 3;
     try {
       const state = await page.evaluate(() => {
         const isVisible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
@@ -591,10 +619,15 @@ class IndigoAirline extends BaseAirline {
         return { isClosed, isAlreadyDone, hasViewBoardingPass, hasCheckInButton };
       });
 
-      this.logger.info({ label, ...state }, 'checkIn: segment state detected');
+      this.logger.info({ label, ...state, attempt }, 'checkIn: segment state detected');
       return state;
     } catch (e) {
-      this.logger.warn({ label, err: e.message }, 'checkIn: segment state detection failed (non-fatal)');
+      if (attempt < MAX_ATTEMPTS) {
+        this.logger.warn({ label, attempt, maxAttempts: MAX_ATTEMPTS, err: e.message }, `_detectSegmentState: retrying (${attempt}/${MAX_ATTEMPTS})`);
+        await new Promise(r => setTimeout(r, 500));
+        return this._detectSegmentState(page, label, attempt + 1);
+      }
+      this.logger.warn({ label, err: e.message }, '_detectSegmentState: failed after all retries (non-fatal)');
       return { isClosed: false, isAlreadyDone: false, hasViewBoardingPass: false, hasCheckInButton: false };
     }
   }
@@ -649,7 +682,8 @@ class IndigoAirline extends BaseAirline {
   // Clicks the NON-active child tab inside flight-journey-tab-wrapper.
   // The wrapper holds exactly 2 children (left = outbound, right = return).
   // Returns true if a tab was found and clicked.
-  async _switchToOtherSegment(page) {
+  async _switchToOtherSegment(page, attempt = 1) {
+    const MAX_ATTEMPTS = 3;
     try {
       const result = await page.evaluate(() => {
         const txt = t => (t || '').replace(/\s+/g, ' ').trim().slice(0, 60);
@@ -702,13 +736,18 @@ class IndigoAirline extends BaseAirline {
       });
 
       if (result.clicked) {
-        this.logger.info(result, 'checkIn: switched to other segment tab');
+        this.logger.info({ ...result, attempt }, 'checkIn: switched to other segment tab');
       } else {
-        this.logger.warn('checkIn: could not locate segment tab children to click');
+        this.logger.warn({ attempt }, 'checkIn: could not locate segment tab children to click');
       }
       return result.clicked;
     } catch (e) {
-      this.logger.warn({ err: e.message }, 'checkIn: segment switch failed (non-fatal)');
+      if (attempt < MAX_ATTEMPTS) {
+        this.logger.warn({ attempt, maxAttempts: MAX_ATTEMPTS, err: e.message }, `_switchToOtherSegment: retrying (${attempt}/${MAX_ATTEMPTS})`);
+        await new Promise(r => setTimeout(r, 500));
+        return this._switchToOtherSegment(page, attempt + 1);
+      }
+      this.logger.warn({ err: e.message }, '_switchToOtherSegment: failed after all retries (non-fatal)');
       return false;
     }
   }
