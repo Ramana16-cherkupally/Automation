@@ -22,7 +22,7 @@ from app.prompts import (
 )
 from app.services.llm import Conversation
 from app.services.logging import TraceLogger
-from app.services.pipeline.intent_classifier import IntentClassification, IntentResult
+from app.services.pipeline.intent import IntentClassification, IntentResult
 
 logger = logging.getLogger(__name__)
 
