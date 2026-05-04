@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, cast
 from app.config import settings
 from app.services.logging import TraceLogger, flush_logs_to_s3
 from app.services.pipeline.entity_extractor import extract_entities
-from app.services.pipeline.intent_classifier import IntentClassification, classify_intent
+from app.services.pipeline.intent import IntentClassification, classify_intent
 from app.services.zoho import associate_tag
 
 logger = logging.getLogger(__name__)
