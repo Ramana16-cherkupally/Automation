@@ -26,7 +26,7 @@ function parseArgs() {
   for (const k of required) {
     if (!args[k]) {
       console.error(`Missing --${k}`);
-      console.error('Usage: node scripts/checkin.js --airline=indigo --pnr=ABC123 --lastName=Doe [--seatPreference=window] [--stopAfter=findBooking] [--isGoingJourney=true] [--isReturnJourney=false]');
+      console.error('Usage: node scripts/checkin.js --airline=indigo --pnr=ABC123 --lastName=Doe [--seatPreference=window] [--stopAfter=findBooking] [--isGoingJourney=true] [--isReturnJourney=false] [--ticketId=255848000000515001]');
       process.exit(1);
     }
   }
