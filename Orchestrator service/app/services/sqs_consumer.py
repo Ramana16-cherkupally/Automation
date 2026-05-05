@@ -6,7 +6,7 @@ from app.config import settings
 from app.services.logging import TraceLogger, flush_logs_to_s3
 from app.services.pipeline.entity_extractor import extract_entities
 from app.services.pipeline.intent import IntentClassification, classify_intent
-from app.services.zoho import associate_tag
+from app.services.zoho import add_internal_comment, associate_tag
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +17,36 @@ def _as_dict(value: Any) -> Dict[str, Any]:
 
 def _as_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+async def _post_classification_failure_comment(
+    tl: TraceLogger,
+    ticket_id: Optional[str],
+    reason: Optional[str],
+) -> None:
+    """Best-effort internal comment on the ticket carrying the classifier's
+    escalation reason, so a human triaging in Zoho Desk has the context inline.
+    Swallows failures so a Zoho hiccup never re-runs the LLM call."""
+    if not ticket_id:
+        return
+    body = (
+        "Automated classifier could not assign an intent.\n\n"
+        f"Reason: {reason or 'No reason provided.'}\n\n"
+        f"Trace ID: {tl.trace_id}"
+    )
+    try:
+        await add_internal_comment(ticket_id, body)
+        tl.info(
+            step="ZOHO_COMMENT",
+            message="Posted CLASSIFICATION_FAILURE reason as internal comment",
+            data={"ticket_id": ticket_id, "reason": reason},
+        )
+    except Exception as e:
+        tl.warning(
+            step="ZOHO_COMMENT",
+            message="Failed to post CLASSIFICATION_FAILURE comment",
+            data={"ticket_id": ticket_id, "error": f"{type(e).__name__}: {e}"},
+        )
 
 
 async def _tag_ticket_with_intents(
@@ -144,6 +174,29 @@ async def process_message(body: str) -> None:
         classification = await classify_intent(email_text=email_text, tl=tl)
 
         await _tag_ticket_with_intents(tl, ticket_id, classification)
+
+        # The model is permitted to escalate via CLASSIFICATION_FAILURE when it
+        # cannot confidently classify (see prompts.py Rules S1/S4/S5/S7). That's
+        # a deterministic outcome — re-running the LLM on the same input would
+        # produce the same answer — so ack the message and skip extraction.
+        if classification.is_failure:
+            tl.warning(
+                step="INTENT.CLASSIFICATION_FAILURE",
+                message="Model returned CLASSIFICATION_FAILURE; skipping entity extraction",
+                data={
+                    "reason": classification.failure_reason,
+                    "raw_response": classification.raw_response,
+                    "usage": classification.usage,
+                },
+            )
+            await _post_classification_failure_comment(
+                tl, ticket_id, classification.failure_reason
+            )
+            tl.finalize(
+                outcome="CLASSIFICATION_FAILURE",
+                error_summary=classification.failure_reason or "model escalated without a reason",
+            )
+            return
 
         # ── Step 2: per-intent entity extraction ──
         extraction = await extract_entities(
