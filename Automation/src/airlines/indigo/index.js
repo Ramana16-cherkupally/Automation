@@ -817,7 +817,7 @@ class IndigoAirline extends BaseAirline {
     return false;
   }
 
-  async checkIn({ seatPreference, isGoingJourney = true, isReturnJourney = false } = {}) {
+  async checkIn({ seatPreference, isGoingJourney = true, isReturnJourney = false, passenger } = {}) {
     const page = this.page;
 
     // Validate page exists
@@ -837,6 +837,39 @@ class IndigoAirline extends BaseAirline {
       const err = new Error('checkIn: max retry depth exceeded — possible infinite loop');
       this.logger.error(err.message);
       throw err;
+    }
+
+    // Handle passenger selection if specified
+    if (passenger) {
+      this.logger.info({ passenger }, 'checkIn: selecting specific passenger');
+      try {
+        const passengerClicked = await page.evaluate((passengerName) => {
+          const passengers = Array.from(document.querySelectorAll('[class*="passenger"]'));
+          for (let i = 0; i < passengers.length; i++) {
+            const pax = passengers[i];
+            const text = pax.innerText || '';
+            if (text.toUpperCase().includes(passengerName.toUpperCase())) {
+              const arrow = pax.querySelector('i.sky-icons.icon-accordion-left-24, [class*="arrow"], [class*="chevron"]');
+              if (arrow) {
+                arrow.click();
+                return true;
+              }
+              pax.click();
+              return true;
+            }
+          }
+          return false;
+        }, passenger).catch(() => false);
+
+        if (passengerClicked) {
+          this.logger.info({ passenger }, 'checkIn: passenger selected');
+          this._selectedPassenger = passenger;
+        } else {
+          this.logger.warn({ passenger }, 'checkIn: passenger not found');
+        }
+      } catch (e) {
+        this.logger.warn({ err: e.message }, 'checkIn: passenger selection error');
+      }
     }
 
     // ── JOURNEY SELECTION: Respect the command parameters ────────────────────────
@@ -1283,6 +1316,21 @@ class IndigoAirline extends BaseAirline {
 
       // Snapshot files already in outputDir so we can detect any new ones
       const beforeFiles = new Set(fs.readdirSync(outputDir));
+
+      // TRACE: Detect and log all passengers on the boarding pass page
+      const passengersOnPage = await page.evaluate(() => {
+        const passengers = Array.from(document.querySelectorAll('[class*="passenger"]'));
+        return passengers.map((pax, idx) => ({
+          index: idx,
+          text: (pax.innerText || '').substring(0, 200).trim(),
+          className: pax.className,
+          hasArrow: !!pax.querySelector('i.sky-icons.icon-accordion-left-24, [class*="arrow"], [class*="chevron"]'),
+        }));
+      }).catch(() => []);
+
+      if (passengersOnPage.length > 0) {
+        this.logger.info({ passengersOnPage }, 'downloadBoardingPass: TRACE - detected passengers on boarding pass page');
+      }
 
       // ===== DOWNLOAD ATTEMPT LOOP =====
       // Try up to 3 times using the same puppeteer-real-browser session.
