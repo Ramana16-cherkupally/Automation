@@ -22,11 +22,44 @@ function parseArgs() {
       return [k, v ?? true];
     })
   );
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // REQUIRED PARAMETERS
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   const required = ['airline', 'pnr', 'lastName'];
   for (const k of required) {
     if (!args[k]) {
       console.error(`Missing --${k}`);
-      console.error('Usage: node scripts/checkin.js --airline=indigo --pnr=ABC123 --lastName=Doe [--seatPreference=window] [--stopAfter=findBooking] [--isGoingJourney=true] [--isReturnJourney=false] [--ticketId=255848000000515001]');
+      console.error('');
+      console.error('═══════════════════════════════════════════════════════════════');
+      console.error('USAGE:');
+      console.error('═══════════════════════════════════════════════════════════════');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=ABC123 --lastName=Doe [OPTIONS]');
+      console.error('');
+      console.error('REQUIRED:');
+      console.error('  --airline=AIRLINE       Airline code (indigo, spicejet, airindia, vistara)');
+      console.error('  --pnr=PNR               Booking reference number');
+      console.error('  --lastName=NAME         Passenger last name');
+      console.error('');
+      console.error('OPTIONAL:');
+      console.error('  --passenger=NAME        Specific passenger to download for (if multiple exist)');
+      console.error('  --seatPreference=PREF   Seat preference (window, aisle, etc)');
+      console.error('  --stopAfter=STAGE       Stop at stage: findBooking, checkIn');
+      console.error('  --isGoingJourney=true   Include outbound flight (default: true)');
+      console.error('  --isReturnJourney=false Include return flight (default: false)');
+      console.error('  --ticketId=ID           Ticket ID for Zoho Desk tagging');
+      console.error('');
+      console.error('EXAMPLES:');
+      console.error('═══════════════════════════════════════════════════════════════');
+      console.error('# Scenario 1: Single passenger - use default download logic');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH');
+      console.error('');
+      console.error('# Scenario 2: Multiple passengers - select specific passenger HARDIK');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH --passenger=HARDIK');
+      console.error('');
+      console.error('# Scenario 3: Multiple passengers - NO passenger specified, use default logic');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH');
+      console.error('');
+      console.error('═══════════════════════════════════════════════════════════════');
       process.exit(1);
     }
   }
