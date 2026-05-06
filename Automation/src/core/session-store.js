@@ -1,7 +1,7 @@
 const fs = require('fs/promises');
 const path = require('path');
 
-const SESSIONS_DIR = path.join(process.cwd(), 'data', 'sessions');
+const SESSIONS_DIR = path.join(__dirname, '..', '..', 'data', 'sessions');
 
 async function sessionPath(userId, airline) {
   const dir = path.join(SESSIONS_DIR, userId);

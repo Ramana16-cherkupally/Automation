@@ -8,7 +8,7 @@
   "airindia": {
     "name": "Air India",
     "module": "./airlines/airindia",
-    "checkInUrl": "https://www.airindia.com/in/en/manage/check-in.html",
+    "checkInUrl": "https://www.airindia.com/",
     "checkInOpensHoursBefore": 48
   },
   "spicejet": {
