@@ -112,7 +112,7 @@ const ERROR_CATEGORIES = {
   }
 };
 
-function tagsForError(err, { stage } = {}) {
+function tagsForError(err, { stage, airline } = {}) {
   const msg = (err?.message || '').toLowerCase();
   const airlineSuffix = airline ? `_${airline.toLowerCase()}` : '';
 
@@ -151,6 +151,7 @@ function tagsForError(err, { stage } = {}) {
   }
 
   // Priority 3: After retry exhausted - categorize by error type with _failed_automation suffix
+  const isAfterRetry = /automation_error|check_in_failed_automation|failed_automation|after.*attempts|max retries/i.test(msg);
   if (isAfterRetry) {
     let category;
     if (/page state is all-false|blank|empty|no content|ui.*blank/.test(msg)) {

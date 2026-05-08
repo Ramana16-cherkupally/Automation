@@ -46,7 +46,15 @@ function parseArgs() {
       console.error('  --stopAfter=STAGE       Stop at stage: findBooking, checkIn');
       console.error('  --isGoingJourney=true   Include outbound flight (default: true)');
       console.error('  --isReturnJourney=false Include return flight (default: false)');
+      console.error('  --mobile=PHONE          Mobile number for check-in (if check-in button found)');
+      console.error('  --email=EMAIL           Email for check-in (if check-in button found)');
       console.error('  --ticketId=ID           Ticket ID for Zoho Desk tagging');
+      console.error('');
+      console.error('JOURNEY PARAMETER LOGIC:');
+      console.error('  true  + false  = Check GOING journey only (default)');
+      console.error('  false + true   = Check RETURN journey only');
+      console.error('  true  + true   = Check GOING journey only (both=true)');
+      console.error('  false + false  = Check RETURN journey only (both=false)');
       console.error('');
       console.error('EXAMPLES:');
       console.error('═══════════════════════════════════════════════════════════════');
@@ -58,6 +66,9 @@ function parseArgs() {
       console.error('');
       console.error('# Scenario 3: Multiple passengers - NO passenger specified, use default logic');
       console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH');
+      console.error('');
+      console.error('# Scenario 4: Check-in button found (seats not allocated) - provide mobile & email');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH --mobile=9999999999 --email=user@example.com');
       console.error('');
       console.error('═══════════════════════════════════════════════════════════════');
       process.exit(1);

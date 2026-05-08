@@ -80,4 +80,29 @@ function cleanupLighthouseTempDirs(logger) {
   }
 }
 
-module.exports = { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs };
+// Delete chrome-* and lighthouse.* temp dirs older than 30 minutes
+function cleanupChromeTempDirs(logger) {
+  try {
+    const tmpDir = os.tmpdir();
+    const THIRTY_MIN = 30 * 60 * 1000;
+    let cleaned = 0;
+
+    for (const entry of fs.readdirSync(tmpDir)) {
+      if (!entry.startsWith('chrome-') && !entry.startsWith('lighthouse.')) continue;
+      const fullPath = path.join(tmpDir, entry);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (Date.now() - stat.mtimeMs > THIRTY_MIN) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          cleaned++;
+        }
+      } catch (_) {}
+    }
+
+    if (cleaned > 0) logger.info({ cleaned }, 'cleanup-chrome-temp: removed stale dirs');
+  } catch (e) {
+    logger.warn({ err: e.message }, 'cleanup-chrome-temp: skipped (non-fatal)');
+  }
+}
+
+module.exports = { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs };
