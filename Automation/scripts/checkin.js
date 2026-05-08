@@ -1,6 +1,20 @@
 require('dotenv').config();
 const { runBooking } = require('../src/orchestrator');
 
+// chrome-launcher on Windows sometimes fails to delete its temp dir with EPERM after browser close; suppress it
+const suppressEpermLighthouse = (err) => {
+  const errMsg = String(err?.path ?? err?.message ?? '');
+  const errCode = err?.code ?? '';
+  // Suppress EPERM errors on lighthouse temp dirs (non-fatal on Windows)
+  if (errCode === 'EPERM' && errMsg.includes('lighthouse')) return;
+  // Also suppress if it's a cleanup-related EPERM error
+  if (errCode === 'EPERM' && (errMsg.includes('Temp') || errMsg.includes('rmSync'))) return;
+  console.error(err);
+  process.exit(1);
+};
+process.on('uncaughtException', suppressEpermLighthouse);
+process.on('unhandledRejection', suppressEpermLighthouse);
+
 function parseArgs() {
   const args = Object.fromEntries(
     process.argv.slice(2).map((a) => {
@@ -8,19 +22,57 @@ function parseArgs() {
       return [k, v ?? true];
     })
   );
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // REQUIRED PARAMETERS
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   const required = ['airline', 'pnr', 'lastName'];
   for (const k of required) {
     if (!args[k]) {
       console.error(`Missing --${k}`);
-      console.error('Usage: node scripts/checkin.js --airline=indigo --pnr=ABC123 --lastName=Doe [--seatPreference=window] [--stopAfter=findBooking]');
+      console.error('');
+      console.error('═══════════════════════════════════════════════════════════════');
+      console.error('USAGE:');
+      console.error('═══════════════════════════════════════════════════════════════');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=ABC123 --lastName=Doe [OPTIONS]');
+      console.error('');
+      console.error('REQUIRED:');
+      console.error('  --airline=AIRLINE       Airline code (indigo, spicejet, airindia, vistara)');
+      console.error('  --pnr=PNR               Booking reference number');
+      console.error('  --lastName=NAME         Passenger last name');
+      console.error('');
+      console.error('OPTIONAL:');
+      console.error('  --passenger=NAME        Specific passenger to download for (if multiple exist)');
+      console.error('  --seatPreference=PREF   Seat preference (window, aisle, etc)');
+      console.error('  --stopAfter=STAGE       Stop at stage: findBooking, checkIn');
+      console.error('  --isGoingJourney=true   Include outbound flight (default: true)');
+      console.error('  --isReturnJourney=false Include return flight (default: false)');
+      console.error('  --ticketId=ID           Ticket ID for Zoho Desk tagging');
+      console.error('');
+      console.error('EXAMPLES:');
+      console.error('═══════════════════════════════════════════════════════════════');
+      console.error('# Scenario 1: Single passenger - use default download logic');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH');
+      console.error('');
+      console.error('# Scenario 2: Multiple passengers - select specific passenger HARDIK');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH --passenger=HARDIK');
+      console.error('');
+      console.error('# Scenario 3: Multiple passengers - NO passenger specified, use default logic');
+      console.error('node scripts/checkin.js --airline=indigo --pnr=R6B6SV --lastName=PARIKH');
+      console.error('');
+      console.error('═══════════════════════════════════════════════════════════════');
       process.exit(1);
     }
   }
+  // Parse boolean flags
+  if (args.isGoingJourney !== undefined) args.isGoingJourney = args.isGoingJourney !== 'false';
+  if (args.isReturnJourney !== undefined) args.isReturnJourney = args.isReturnJourney !== 'false';
   return args;
 }
 
 (async () => {
   const args = parseArgs();
+  console.log(`[CHECKIN] Starting check-in for PNR: ${args.pnr} on ${args.airline}`);
   const result = await runBooking(args);
+  console.log(`[CHECKIN] Check-in result: ${result.ok ? 'SUCCESS' : 'FAILED'}`);
   process.exit(result.ok ? 0 : 1);
 })();

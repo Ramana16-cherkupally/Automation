@@ -22,6 +22,12 @@ from app.db.models.travel_preferences import (
     EmployeeInternationalCarRentalPreference,
     EmployeeTravelPreferences,
 )
+from app.db.models.booking import Booking
+from app.db.models.passenger import Passenger
+from app.db.models.flight_segment import FlightSegment
+from app.db.models.ticket import Ticket
+from app.db.models.boarding_pass import BoardingPass
+from app.db.models.fare_details import FareDetails
 
 __all__ = [
     "Branch",
@@ -40,4 +46,10 @@ __all__ = [
     "EmployeePassport",
     "EmployeeTravelPreferences",
     "Grade",
+    "Booking",
+    "Passenger",
+    "FlightSegment",
+    "Ticket",
+    "BoardingPass",
+    "FareDetails",
 ]

@@ -1,11 +1,36 @@
 const path = require('path');
+const fs = require('fs/promises');
 const airlinesConfig = require('./config/airlines.json');
 const { launchBrowser } = require('./core/browser-factory');
 const { launchRealBrowser } = require('./core/real-browser-factory');
 const { notifySuccess, notifyFailure } = require('./services/notifier');
 const { saveBoardingPass } = require('./services/pdf');
+const { associateTag } = require('./services/zoho-desk');
+const { tagsForError } = require('./services/error-tags');
 const { retry } = require('./utils/retry');
 const logger = require('./utils/logger');
+const { createRunLogger } = logger;
+const { AlreadyCheckedInError } = require('./airlines/indigo');
+const isAlreadyCheckedInError = err => err instanceof AlreadyCheckedInError || err?.name === 'AlreadyCheckedInError';
+const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs } = require('./utils/startup-cleanup');
+
+// 🔴 Detect invalid credential errors (non-retryable, tag immediately)
+const isInvalidCredentialsError = (err) => {
+  const msg = (err?.message || '').toLowerCase();
+  return /error in fetching pnr|pnr.*not found|invalid.*pnr|pnr.*invalid|credentials.*rejected|credentials.*wrong|credentials.*invalid|form submission rejected|form error|invalid.*details|invalid.*booking|email.*not match|last name.*not match|details entered by you are incorrect|details.*incorrect|verify your booking|incorrect.*details|wrong.*pnr|wrong.*booking/.test(msg);
+};
+
+// 🟡 Detect boarding pass not available (retryable - wait for check-in window to open)
+const isBoardingPassNotAvailableError = (err) => {
+  const msg = (err?.message || '').toLowerCase();
+  return /no boarding pass available|boarding pass not visible|seat not allocated|check-in.*closed|web check-in.*not.*open/.test(msg);
+};
+
+// 🔵 Detect passenger selection failure (retryable - immediate retry for passenger click issues)
+const isPassengerSelectionRetryError = (err) => {
+  const msg = (err?.message || '').toLowerCase();
+  return /retry_required|passenger selection failed|passenger click might have failed/.test(msg);
+};
 
 function loadAirline(key) {
   const entry = airlinesConfig[key];
@@ -14,45 +39,268 @@ function loadAirline(key) {
   return { Module, config: entry };
 }
 
-async function runBooking({ airline, pnr, lastName, seatPreference, stopAfter }) {
+function makeRunId(airline, pnr) {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  return `${date}_${time}_${airline}_${pnr}`;
+}
+
+const WORKFLOW_STEPS = ['openSite', 'findBooking', 'checkIn', 'downloadBoardingPass'];
+function logStepStart(runLog, stepName, stepIndex) {
+  const totalSteps = WORKFLOW_STEPS.length;
+  runLog.info(`\n${'='.repeat(60)}`);
+  runLog.info(`[${stepIndex + 1}/${totalSteps}] ▶ START: ${stepName}`);
+  runLog.info(`${'='.repeat(60)}`);
+}
+
+function logStepEnd(runLog, stepName, stepIndex, details = {}) {
+  const totalSteps = WORKFLOW_STEPS.length;
+  runLog.info(`[${stepIndex + 1}/${totalSteps}] ✓ DONE: ${stepName}`, details);
+  runLog.info(`${'-'.repeat(60)}\n`);
+}
+
+function logErrorTrace(runLog, errorType, stage, error, additionalContext = {}) {
+  runLog.error(`\n${'!'.repeat(60)}`);
+  runLog.error(`! ERROR TRACE`);
+  runLog.error(`! Type: ${errorType}`);
+  runLog.error(`! Stage: ${stage}`);
+  runLog.error(`! Message: ${error?.message || 'Unknown error'}`);
+  if (error?.stack) {
+    runLog.error(`! Stack: ${error.stack.split('\n')[1]?.trim()}`);
+  }
+  if (Object.keys(additionalContext).length > 0) {
+    runLog.error(`! Context:`, additionalContext);
+  }
+  runLog.error(`${'!'.repeat(60)}\n`);
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// BOOKING ORCHESTRATOR - Main workflow coordinator
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Parameters:
+//   - airline: airline code (indigo, spicejet, etc)
+//   - pnr: booking reference number
+//   - lastName: passenger last name for booking lookup
+//   - passenger: OPTIONAL - specific passenger to download for (if multiple exist)
+//   - seatPreference: preferred seat type (window, aisle, etc)
+//   - stopAfter: stop execution at specific stage (for debugging)
+//   - isGoingJourney: include outbound flight check-in
+//   - isReturnJourney: include return flight check-in
+//   - ticketId: optional ticket ID for Zoho Desk tagging
+//   - _retryCount: internal counter for boarding pass availability retries
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, ticketId, _retryCount = 0 }) {
+  const MAX_BP_RETRIES = 3;
+  if (_retryCount > 0) {
+    const runId = makeRunId(airline, pnr);
+    const runLog = createRunLogger(runId);
+    runLog.info({ airline, pnr, retryCount: _retryCount, maxRetries: MAX_BP_RETRIES }, 'boarding pass retry attempt');
+  }
+  const runId = makeRunId(airline, pnr);
+  const runLog = createRunLogger(runId);
+
+  // Log workflow header
+  runLog.info(`\n${'#'.repeat(60)}`);
+  runLog.info(`# CHECK-IN WORKFLOW STARTED`);
+  runLog.info(`# RunID: ${runId}`);
+  runLog.info(`# Airline: ${airline} | PNR: ${pnr} | Name: ${lastName}`);
+  runLog.info(`${'#'.repeat(60)}\n`);
+
+  let stage = 'init';
+
   const { Module: AirlineClass, config } = loadAirline(airline);
   let browser;
   let preMadePage = null;
+
+  // Kill stale Chrome processes + clean lighthouse temp dirs before every launch.
+  // Prevents zombie Chrome accumulation when running 100s of bookings in sequence.
+  cleanupStaleChromeProcesses(runLog);
+  cleanupLighthouseTempDirs(runLog);
+
+  runLog.info({ useRealBrowser: !!AirlineClass.useRealBrowser }, 'launching browser');
   if (AirlineClass.useRealBrowser) {
-    logger.info(`${airline}: using puppeteer-real-browser (Akamai-grade evasion)`);
+    runLog.info('using puppeteer-real-browser (Akamai-grade evasion)');
     const real = await launchRealBrowser();
     browser = real.browser;
     preMadePage = real.page;
   } else {
     browser = await launchBrowser({ headless: process.env.HEADLESS === 'true' });
   }
+  runLog.info('browser launched');
 
-  const instance = new AirlineClass({ browser, page: preMadePage, logger, config });
-  const keepOpen = stopAfter === 'findBooking';
+  const instance = new AirlineClass({ browser, page: preMadePage, logger: runLog, config, runId });
+  const keepOpen = stopAfter === 'findBooking' || stopAfter === 'checkIn';
   try {
-    await retry(() => instance.openSite(), { attempts: 2 });
+    stage = 'openSite';
+    logStepStart(runLog, 'openSite', 0);
+    await retry(() => instance.openSite(), { attempts: 3 });
+    logStepEnd(runLog, 'openSite', 0);
+
+    stage = 'findBooking';
+    logStepStart(runLog, 'findBooking', 1);
     await instance.findBooking({ pnr, lastName });
-    if (keepOpen) {
-      logger.info('stopAfter=findBooking — browser stays open for inspection. Press Ctrl+C to exit.');
+    logStepEnd(runLog, 'findBooking', 1, { pnr, lastName });
+
+    if (stopAfter === 'findBooking') {
+      runLog.info('stopAfter=findBooking — browser stays open for inspection. Press Ctrl+C to exit.');
       await new Promise(() => {});
       return { ok: true };
     }
-    await instance.checkIn({ seatPreference });
-    const outputDir = path.join(process.cwd(), 'data', 'boarding-passes');
-    const passFile = await instance.downloadBoardingPass({ outputDir });
+
+    stage = 'checkIn';
+    logStepStart(runLog, 'checkIn', 2);
+    // Pass passenger parameter to checkIn method for potential passenger selection
+    await instance.checkIn({ seatPreference, isGoingJourney, isReturnJourney, passenger });
+    logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney, isReturnJourney, passengerSelected: !!passenger });
+
+    if (stopAfter === 'checkIn') {
+      runLog.info('stopAfter=checkIn — browser stays open for inspection. Press Ctrl+C to exit.');
+      await new Promise(() => {});
+      return { ok: true };
+    }
+
+    stage = 'downloadBoardingPass';
+    logStepStart(runLog, 'downloadBoardingPass', 3);
+    const outputDir = path.join(__dirname, '..', 'data', 'boarding-passes');
+    let tempFile = await instance.downloadBoardingPass({ outputDir });
+
+    // Use saveBoardingPass utility to save with proper descriptive name
+    try {
+      const pdfBuffer = await fs.readFile(tempFile);
+      const passFile = await saveBoardingPass({
+        buffer: pdfBuffer,
+        outputDir,
+        airline,
+        pnr,
+        passenger: lastName
+      });
+
+      // Delete temporary file with timestamp name
+      await fs.unlink(tempFile).catch(() => {});
+
+      tempFile = passFile;
+      runLog.info({ passFile }, 'boarding pass saved with descriptive name via pdf service');
+    } catch (saveErr) {
+      runLog.warn({ err: saveErr.message, tempFile }, 'pdf service save failed (non-fatal) — keeping original file');
+    }
+    const passFile = tempFile;
+
+    logStepEnd(runLog, 'downloadBoardingPass', 3, { passFile });
+    runLog.info(`\n${'*'.repeat(60)}`);
+    runLog.info('✓ CHECK-IN COMPLETED SUCCESSFULLY');
+    runLog.info(`${'*'.repeat(60)}\n`);
+
     await notifySuccess({ airline, pnr, passFile });
     return { ok: true, passFile };
   } catch (err) {
+    if (isAlreadyCheckedInError(err)) {
+      runLog.warn({ reason: err.message }, 'run ended early: check-in already done or web check-in closed — closing browser');
+      // Still capture screenshot for expected-but-important states (web check-in closed, check-in already done, etc)
+      await instance._saveFailureScreenshot(runId).catch(() => {});
+
+      // Tag the error in Zoho Desk with appropriate category
+      if (ticketId) {
+        const errorInfo = tagsForError(err, { stage, airline });
+        try {
+          await associateTag(ticketId, errorInfo.tags);
+          runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, '✓ Zoho Desk ticket tagged (early exit)');
+        } catch (tagErr) {
+          runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, '✗ Zoho Desk tag association failed (non-fatal)');
+        }
+      }
+      return { ok: true, skipped: true, reason: err.message };
+    }
+
+    // 🔴 CHECK IF INVALID CREDENTIALS (don't retry, tag immediately)
+    if (isInvalidCredentialsError(err)) {
+      logErrorTrace(runLog, 'INVALID_CREDENTIALS', stage, err, { pnr, airline });
+      await instance._saveFailureScreenshot(runId).catch(() => {});
+      const errorInfo = tagsForError(err, { stage, airline });
+
+      if (ticketId) {
+        try {
+          await associateTag(ticketId, errorInfo.tags);
+          runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, '✓ Zoho Desk ticket tagged (invalid credentials)');
+        } catch (tagErr) {
+          runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, '✗ Zoho Desk tag association failed (non-fatal)');
+        }
+      }
+      return { ok: false, error: err, reason: errorInfo.reason };
+    }
+
+    // 🔵 CHECK IF PASSENGER SELECTION FAILED (retryable - immediate retry)
+    if (isPassengerSelectionRetryError(err)) {
+      if (_retryCount < MAX_BP_RETRIES) {
+        logErrorTrace(runLog, 'PASSENGER_SELECTION_FAILED', stage, err, { retryCount: _retryCount, maxRetries: MAX_BP_RETRIES, action: 'RETRYING' });
+        await instance._saveFailureScreenshot(runId).catch(() => {});
+        await instance.close().catch(() => {});
+        await browser.close().catch(() => {});
+        runLog.warn({ passengerRequested: passenger, attempt: _retryCount + 1 }, '🔄 Retrying passenger selection and check-in');
+        return runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney, isReturnJourney, ticketId, _retryCount: _retryCount + 1 });
+      } else {
+        logErrorTrace(runLog, 'PASSENGER_SELECTION_FAILED', stage, err, { retryCount: _retryCount, maxRetries: MAX_BP_RETRIES, action: 'MAX_RETRIES_EXCEEDED' });
+      }
+    }
+
+    // 🟡 CHECK IF BOARDING PASS NOT AVAILABLE YET (retryable - retry immediately)
+    if (isBoardingPassNotAvailableError(err)) {
+      if (_retryCount < MAX_BP_RETRIES) {
+        logErrorTrace(runLog, 'BOARDING_PASS_UNAVAILABLE', stage, err, { retryCount: _retryCount, maxRetries: MAX_BP_RETRIES, action: 'RETRYING' });
+        await instance._saveFailureScreenshot(runId).catch(() => {});
+        await instance.close().catch(() => {});
+        await browser.close().catch(() => {});
+        return runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney, isReturnJourney, ticketId, _retryCount: _retryCount + 1 });
+      } else {
+        logErrorTrace(runLog, 'BOARDING_PASS_UNAVAILABLE', stage, err, { retryCount: _retryCount, maxRetries: MAX_BP_RETRIES, action: 'MAX_RETRIES_EXCEEDED' });
+      }
+    }
+
+    logErrorTrace(runLog, 'GENERAL_ERROR', stage, err, { pnr, airline, runId });
+    await instance._saveFailureScreenshot(runId).catch(() => {});
     await notifyFailure({ airline, pnr, error: err });
+
+    if (ticketId) {
+      const errorInfo = tagsForError(err, { stage, isAfterRetry: true, airline });
+      try {
+        await associateTag(ticketId, errorInfo.tags);
+        runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, 'Zoho Desk ticket tagged (after error in checkIn stage)');
+      } catch (tagErr) {
+        runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
+      }
+    } else {
+      runLog.info('no ticketId provided — skipping Zoho Desk tag association');
+    }
+    // Final error summary
+    runLog.error(`\n${'*'.repeat(60)}`);
+    runLog.error('✗ CHECK-IN FAILED');
+    runLog.error(`Stage: ${stage}`);
+    runLog.error(`Error: ${err?.message || 'Unknown error'}`);
+    runLog.error(`${'*'.repeat(60)}\n`);
+
     if (keepOpen) {
-      logger.warn('Error hit — browser stays open so you can see what happened. Press Ctrl+C to exit.');
+      runLog.warn('Error hit — browser stays open so you can see what happened. Press Ctrl+C to exit.');
       await new Promise(() => {});
     }
     return { ok: false, error: err };
   } finally {
     if (!keepOpen) {
-      await instance.close();
-      await browser.close();
+      runLog.info('closing browser');
+      await instance.close().catch(err => {
+        if (err?.code === 'EPERM') runLog.warn({ err: err.message }, 'instance.close() EPERM (non-fatal)');
+        else throw err;
+      });
+      // Small delay lets Chrome release temp file handles on Windows before chrome-launcher destroyTmp runs
+      await new Promise(r => setTimeout(r, 400));
+      await browser.close().catch(err => {
+        if (err?.code === 'EPERM' || (err?.message && err.message.includes('EPERM'))) {
+          runLog.warn({ err: err.message }, 'browser.close() EPERM (non-fatal Windows cleanup)');
+        } else {
+          throw err;
+        }
+      });
+      runLog.info({ runId }, 'session ended');
     }
   }
 }
