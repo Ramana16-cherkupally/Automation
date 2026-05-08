@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Set
 
+CLASSIFICATION_FAILURE = "CLASSIFICATION_FAILURE"
+
 VALID_INTENTS: Set[str] = {
     "FLIGHT_OPTIONS",
     "TICKET_ISSUANCE",
     "BOARDING_PASS",
     "OUT_OF_SCOPE",
+    CLASSIFICATION_FAILURE,
 }
 
 VALID_PRIMARY_TAGS: Set[str] = {
@@ -30,4 +33,5 @@ PRIORITY_ORDER = {
     "TICKET_ISSUANCE": 1,
     "BOARDING_PASS": 2,
     "OUT_OF_SCOPE": 3,
+    CLASSIFICATION_FAILURE: 4,
 }
