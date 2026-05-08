@@ -15,6 +15,7 @@ from typing import Optional
 from app.config import settings
 from app.services.aws.bedrock_client import close_client as close_bedrock
 from app.services.aws.s3_client import close_client as close_s3
+from app.services.aws.ses_client import close_client as close_ses
 from app.services.aws.sqs_client import close_client, delete_message, receive_messages
 from app.services.sqs_consumer import process_message
 
@@ -95,6 +96,7 @@ async def _main() -> None:
         await close_client()
         await close_s3()
         await close_bedrock()
+        await close_ses()
 
 
 if __name__ == "__main__":

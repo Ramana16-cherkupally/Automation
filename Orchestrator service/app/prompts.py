@@ -702,6 +702,11 @@ SYSTEM RULES — HIGHEST PRIORITY
   Leg2.to == Leg1.from exactly. A multi-city loop back to origin is NOT a round trip.
 - Do NOT infer tripType as "roundTrip" unless an explicit return leg or return date is present.
   When in doubt, default to "oneWay".
+- If the email contains a tabular layout with a "Return Date" (or equivalent) column and that
+  column is populated for a row, treat that row as "roundTrip" — even if the return date equals
+  the travel date. The presence of a value in the return-date column is authoritative.
+- A same-day return (depDate == arrDate) is still a valid roundTrip. Do NOT downgrade it to
+  "oneWay" merely because the two dates match.
 - Always generate one payload per unique route-date combination. Same route on N dates = N payloads.
 - Always validate every payload independently. A single missing required field or uncertainty
   in any payload sets the overall result to "FAILED".
@@ -744,6 +749,14 @@ Examples:
 
   "HYD to BLR on 2nd May and 4th May, then BLR to DEL on 10th May"
   → 3 payloads total: 2x HYD→BLR (different dates) + 1x BLR→DEL
+
+  Tabular request with a Return Date column (same-day return included):
+    | From | To  | Travel Date  | Return Date  |
+    | HYD  | DEL | 2026-03-01   | 2026-03-02   |
+    | HYD  | DEL | 2026-03-09   | 2026-03-09   |
+  → 2 payloads, both tripType = "roundTrip".
+    Row 2 has depDate == arrDate (same-day return) — still a roundTrip because the
+    "Return Date" column is populated.
 
 Each payload is always treated as an independent search request.
 

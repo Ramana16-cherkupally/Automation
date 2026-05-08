@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     sqs_wait_time_seconds: int = 20     # long-poll window, 0..20
     sqs_visibility_timeout: int = 60    # seconds
 
+    # AWS SES — agent-facing alert emails on soft pipeline failures
+    ses_region: str = "ap-south-2"
+    ses_endpoint_url: Optional[str] = None  # For LocalStack in development
+    ses_from_address: str = ""              # Must be a verified SES identity
+    ses_triage_recipients: str = ""         # Comma-separated list of agent emails
+
     # AWS Bedrock — LLM inference for the orchestration pipeline
     bedrock_region: str = "ap-south-1"
     bedrock_model_id: str = "global.amazon.nova-2-lite-v1:0"
@@ -61,6 +67,9 @@ class Settings(BaseSettings):
     zoho_desk_org_id: Optional[str] = None
     zoho_accounts_base_url: str = "https://accounts.zoho.in"
     zoho_desk_base_url: str = "https://desk.zoho.in"
+    zoho_ticket_url_template: str = (
+        "https://desk.zoho.in/agent/zunatravel/zuna/tickets/details/{ticket_id}"
+    )
 
     class Config:
         env_file = _resolve_env_file()
