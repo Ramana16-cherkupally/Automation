@@ -151,6 +151,18 @@ class IndigoAirline extends BaseAirline {
     return 'indigo';
   }
 
+  constructor(opts) {
+    super(opts);
+    // Initialize parameter storage for unified retry mechanism
+    this._originalParams = {
+      findBooking: null,      // { pnr, lastName }
+      checkIn: null,          // { seatPreference, isGoingJourney, isReturnJourney, passenger, mobile, email }
+      downloadBoardingPass: null  // { outputDir }
+    };
+    this._checkinRetryCount = 0;
+    this._downloadRetryCount = 0;
+  }
+
   async openSite() {
     if (!this.page) {
       if (!this.browser) {
@@ -437,6 +449,14 @@ class IndigoAirline extends BaseAirline {
       throw err;
     }
 
+    // Store original parameters for unified retry mechanism
+    this._originalParams.findBooking = { pnr, lastName };
+    this.logger.info({
+      pnr,
+      lastNameType: /@/.test(lastName) ? 'email' : 'name',
+      storedAt: 'findBooking entry point'
+    }, '💾 Stored original findBooking parameters for retry chain');
+
     this._lastPnr = pnr;
     this._lastLastName = lastName;
     const page = this.page;
@@ -481,14 +501,21 @@ class IndigoAirline extends BaseAirline {
       // │          → Log what parameters were stripped
       // └────────────────────────────────────────────────────────────────────
       if (attempt > 1) {
+        // ┌─ RETRY MECHANISM: Form Submission Retry ──────────────────────────
+        // │ Attempt: N/3
+        // │ Reason: Form validation failed, field not found, or navigation error
+        // │ Action: Navigate to clean base URL and try again
+        // └───────────────────────────────────────────────────────────────────
         this.logger.warn({
           attempt,
+          maxAttempts: MAX_ATTEMPTS,
           pnr,
+          lastNameProvided: !!lastName,
           previousUrl: currentUrl,
           previousUrlParams: urlParamKeys.length > 0 ? urlParamKeys.join(', ') : 'none',
           retryUrl: BASE_CHECKIN_URL,
           reason: 'required field not found or validation failed'
-        }, 'findBooking: retrying from clean base check-in form');
+        }, `RETRY MECHANISM #1: Form Submission Retry (attempt ${attempt}/${MAX_ATTEMPTS}) — navigating to clean base URL`);
 
         await page.goto(BASE_CHECKIN_URL, {
           waitUntil: 'networkidle2', timeout: 60000,
@@ -496,6 +523,31 @@ class IndigoAirline extends BaseAirline {
           this.logger.warn({ err: e.message, url: BASE_CHECKIN_URL }, 'findBooking: navigation to base form failed');
           throw e;
         });
+
+        // ┌─ STRIP URL PARAMETERS added by IndiGo's SPA ──────────────────────────
+        // │ After page.goto() completes, IndiGo's JavaScript adds linkNav parameter
+        // │ This redirects to ads section instead of form page
+        // │ Solution: Use history.replaceState() to remove parameters and reload
+        // └───────────────────────────────────────────────────────────────────────
+        const urlAfterGoto = page.url();
+        if (urlAfterGoto.includes('?')) {
+          const urlObj = new URL(urlAfterGoto);
+          this.logger.warn({
+            urlBefore: BASE_CHECKIN_URL,
+            urlAfter: urlAfterGoto,
+            parameters: Array.from(urlObj.searchParams.keys()).join(', ')
+          }, 'findBooking: IndiGo added parameters after page.goto() — stripping them');
+
+          // Remove parameters using browser history API
+          await page.evaluate(() => {
+            const cleanUrl = window.location.origin + window.location.pathname;
+            window.history.replaceState({}, document.title, cleanUrl);
+          });
+
+          await randomDelay(1000, 2000);
+          this.logger.info({ cleanUrl: page.url() }, 'findBooking: URL parameters stripped, page reloaded to clean state');
+        }
+
         await this.humanWarmup();
 
         // ┌─ CHECK FOR ERROR POPUPS on form page load ─────────────────────────
@@ -697,7 +749,7 @@ class IndigoAirline extends BaseAirline {
             lastError: err.message,
             errorType: isErrorPopup ? 'error-popup' : isSessionExpired ? 'session-expired' : isInvalidCredentials ? 'invalid-credentials' : 'form-submission-failed'
           }, 'findBooking: max attempts exhausted — automation_error');
-          throw new Error(`automation_error: findBooking failed after ${MAX_ATTEMPTS} attempts to ${BASE_CHECKIN_URL} — ${err.message}`);
+          throw new Error(`form_submission_failed_automation: findBooking failed after ${MAX_ATTEMPTS} attempts — ${err.message}`);
         }
 
         // Capture error screenshot for critical errors (popup, form error, session expired)
@@ -1383,8 +1435,19 @@ class IndigoAirline extends BaseAirline {
       // │
       // │ Error handling: If not found after all selectors → Log warning, continue
       // └────────────────────────────────────────────────────────────────────
-      this.logger.info('HUMAN BEHAVIOR: waiting for page to be interactive');
-      await randomDelay(2000, 4000);
+      // Smart wait: Check if Check-in button is visible, else wait
+      const checkInBtnReady = await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+        return buttons.some(b => b.innerText.includes('Check - in') || b.innerText.includes('Check In'));
+      }).catch(() => false);
+
+      if (!checkInBtnReady) {
+        this.logger.info('HUMAN BEHAVIOR: waiting for Check-in button to appear');
+        await randomDelay(1500, 2500); // Reduced from 2000-4000ms
+      } else {
+        this.logger.info('HUMAN BEHAVIOR: Check-in button already visible, minimal wait');
+        await randomDelay(600, 1000);
+      }
 
       const step1Selectors = ['::-p-text(Check - in)', 'button::-p-text(Check - in)', 'a::-p-text(Check-in)'];
       let step1Done = false;
@@ -1450,6 +1513,32 @@ class IndigoAirline extends BaseAirline {
           const urlAfter = page.url();
           this.logger.info({ step: 1, action: 'navigation-complete', url_after: urlAfter }, '✓ [Step 1] Page navigation completed');
 
+          // ┌─ STRIP URL PARAMETERS added by IndiGo's SPA after button click ──────
+          // │ When Check-in button is clicked, IndiGo adds linkNav parameter
+          // │ This parameter causes SPA to render wrong state
+          // │ Solution: Remove parameter and reload page so SPA re-renders correctly
+          // └─────────────────────────────────────────────────────────────────────
+          if (urlAfter.includes('?')) {
+            const urlObj = new URL(urlAfter);
+            const cleanUrl = urlObj.origin + urlObj.pathname;
+            this.logger.warn({
+              urlWithParams: urlAfter,
+              parameters: Array.from(urlObj.searchParams.keys()).join(', ')
+            }, '⚠️ [Step 1] IndiGo added parameters after Check-in button click — stripping and reloading');
+
+            // Remove parameter from URL and reload page (not navigate away)
+            await page.evaluate((clean) => {
+              // Use pushState to update URL, then reload page to get fresh SPA state
+              window.history.pushState({}, document.title, clean);
+              window.location.reload();
+            }, cleanUrl);
+
+            // Wait for page to reload
+            await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
+            await randomDelay(2000, 3000);
+            this.logger.info({ currentUrl: page.url() }, '✓ [Step 1] Page reloaded with clean URL');
+          }
+
           // HUMAN BEHAVIOR: Wait after navigation and read new page
           this.logger.info({ step: 1, action: 'wait-after-nav' }, '⏱️ [Step 1] Waiting after navigation for page to fully load');
           await randomDelay(3000, 5000);
@@ -1472,50 +1561,438 @@ class IndigoAirline extends BaseAirline {
 
       if (!step1Done) {
         this.logger.error({ step: 1, status: 'FAILED', attempted_selectors: step1Selectors.length, url: page.url(), attempt: retryDepth + 1 }, '❌ [Step 1] Check-in button NOT FOUND after trying all selectors — will trigger retry');
-        throw new Error('_handleCheckInFlow: [Step 1] Check-in button not found after all selector attempts');
+        throw new Error('checkin_error_failed_automation: [Step 1] Check-in button not found after all selector attempts');
       }
 
-      // Step 2: Click First Next button (no navigation wait)
-      this.logger.info('_handleCheckInFlow: [Step 2] clicking First Next button');
+      // ┌─ STEP 2: Validate elements exist BEFORE clicking ─────────────────────
+      // │ Check if Next button exists on page
+      // │ If NOT found → Throw error immediately (don't click anything)
+      // │ Retry mechanism will handle the recovery
+      // └──────────────────────────────────────────────────────────────────────
+      this.logger.info('_handleCheckInFlow: [Step 2] VALIDATING if Next button exists (checking ALL selectors at once)');
       const step2Selectors = ['div.fare-summary-actions button', 'button::-p-text(Next)'];
-      for (const sel of step2Selectors) {
-        const elem = await page.$(sel).catch(() => null);
-        if (elem) {
-          await page.click(sel);
-          await randomDelay(1500, 2500);
-          this.logger.info({ selector: sel }, '_handleCheckInFlow: [Step 2] First Next clicked');
-          break;
+
+      // Check ALL selectors in ONE condition
+      const step2Result = await page.evaluate((selectors) => {
+        for (const sel of selectors) {
+          const elem = document.querySelector(sel);
+          if (elem) {
+            return {
+              found: true,
+              selector: sel,
+              tag: elem.tagName,
+              text: (elem.innerText || elem.textContent || '').slice(0, 100),
+              className: elem.className,
+              id: elem.id,
+              boundingBox: elem.getBoundingClientRect().toJSON()
+            };
+          }
         }
+        return { found: false };
+      }, step2Selectors).catch(() => ({ found: false }));
+
+      if (!step2Result.found) {
+        this.logger.error({ selectors: step2Selectors, url: page.url() }, '❌ [Step 2] Next button NOT FOUND on any selector — calling retry immediately');
+        throw new Error('checkin_error_failed_automation: [Step 2] Next button not found on page — wrong page state');
       }
 
-      // Step 3: Click Second Next button (WITH navigation wait)
-      this.logger.info('_handleCheckInFlow: [Step 3] clicking Second Next button');
+      this.logger.info({
+        selector: step2Result.selector,
+        elementInfo: step2Result,
+        url: page.url()
+      }, '✓ [Step 2] Next button FOUND — clicking this element');
+
+      await page.click(step2Result.selector);
+      await randomDelay(1500, 2500);
+      this.logger.info({ selector: step2Result.selector, elementInfo: step2Result }, '✓ [Step 2] Element clicked successfully');
+
+      // ┌─ STEP 2.5: MULTI-PASSENGER MEAL SELECTION (appears after Step 2 Next click) ─
+      // │ Purpose: Handle "Choose now" meal selection popup(s) that appear after
+      // │          clicking Next on add-on page
+      // │
+      // │ Flow:
+      // │   1. Check if "Choose now" popup appears after Next click
+      // │   2. If popup found → click it, select first meal
+      // │   3. Click Next to proceed to next passenger or passenger-details
+      // │   4. If another "Choose now" popup appears → repeat for next passenger
+      // │   5. If no popup → continue to Step 3 (normal flow)
+      // │
+      // │ Non-fatal: If no "Choose now" popup, loop exits and proceeds normally
+      // └─────────────────────────────────────────────────────────────────────
+      this.logger.info('_handleCheckInFlow: [Step 2.5] CHECKING for "Choose now" meal selection popup(s)');
+
+      let mealSelectionAttempt = 0;
+      const MAX_MEAL_ATTEMPTS = 10;
+
+      while (mealSelectionAttempt < MAX_MEAL_ATTEMPTS) {
+        mealSelectionAttempt++;
+        this.logger.info({ attempt: mealSelectionAttempt, max: MAX_MEAL_ATTEMPTS }, `_handleCheckInFlow: [Step 2.5] Meal selection check iteration ${mealSelectionAttempt}`);
+
+        // Check for "Choose now" popup
+        const chooseNowSelectors = [
+          '::-p-aria(Choose now)',
+          'button::-p-text(Choose now)',
+          '::-p-text(Choose now)',
+          'div.pe-left-side-v2 button',
+          'div.design-system-modal-component-wrapper button'
+        ];
+
+        let chooseNowFound = false;
+        let chooseNowSelector = null;
+
+        for (const sel of chooseNowSelectors) {
+          const elem = await page.$(sel).catch(() => null);
+          if (elem) {
+            chooseNowFound = true;
+            chooseNowSelector = sel;
+            this.logger.info({ selector: sel, attempt: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] "Choose now" popup FOUND for passenger ${mealSelectionAttempt}`);
+            break;
+          }
+        }
+
+        // No more "Choose now" popups → Exit loop
+        if (!chooseNowFound) {
+          this.logger.info({ attempt: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] No "Choose now" popup found — proceeding to Step 3`);
+          break;
+        }
+
+        // Click "Choose now" button
+        try {
+          this.logger.info({ selector: chooseNowSelector, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] CLICKING "Choose now" for passenger ${mealSelectionAttempt}`);
+          await page.click(chooseNowSelector);
+          await randomDelay(1000, 1500);
+          this.logger.info({ selector: chooseNowSelector, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] "Choose now" clicked successfully`);
+        } catch (clickErr) {
+          this.logger.warn({ err: clickErr.message, selector: chooseNowSelector, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Failed to click "Choose now" — skipping for this passenger`);
+          await randomDelay(500, 800);
+          continue;
+        }
+
+        // ┌─ SCROLL DOWN to reveal meal options ────────────────────────────────
+        // │ Purpose: Make meal selection items visible before clicking
+        // └─────────────────────────────────────────────────────────────────────
+        this.logger.info({ passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Scrolling down to reveal meal options for passenger ${mealSelectionAttempt}`);
+        await page.evaluate(() => {
+          window.scrollBy(0, 300);
+        });
+        await randomDelay(800, 1200);
+        this.logger.info({ passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Scroll complete — meal options should be visible`);
+
+        // ┌─ SELECT FIRST MEAL ──────────────────────────────────────────────────
+        // │ Purpose: Click the first available meal button and VERIFY selection
+        // │ Scrolling ensures meal items are visible before clicking
+        // │ Verification: Check button state change after click
+        // └─────────────────────────────────────────────────────────────────────
+        const mealSelectors = [
+          'div.main-card-meals-list > div > div:nth-of-type(2) div.skyplus-meal-card__button-container button',
+          'div.skyplus-meal-card__button-container button',
+          '[class*="meal"] button[class*="add"]',
+          'button::-p-text(Add)',
+          'div.skyplus-meal-card button'
+        ];
+
+        let mealSelected = false;
+        let mealButtonInfo = null;
+
+        for (const sel of mealSelectors) {
+          try {
+            const mealBtn = await page.$(sel).catch(() => null);
+            if (mealBtn) {
+              this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] First meal button FOUND — getting button info for passenger ${mealSelectionAttempt}`);
+
+              // Get button state BEFORE click
+              const beforeState = await page.$eval(sel, (el) => ({
+                text: (el.innerText || el.textContent || '').trim(),
+                className: el.className,
+                disabled: el.disabled,
+                ariaLabel: el.getAttribute('aria-label'),
+                dataTestId: el.getAttribute('data-testid')
+              })).catch(() => null);
+
+              this.logger.info({ buttonBefore: beforeState, selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Button state BEFORE click`);
+
+              // Scroll meal button into view
+              await page.$eval(sel, (el) => {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }).catch(() => null);
+              await randomDelay(800, 1200);
+
+              // Click the meal button
+              this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] CLICKING meal button for passenger ${mealSelectionAttempt}`);
+              await page.click(sel);
+              await randomDelay(1200, 1500);
+
+              // Get button state AFTER click
+              const afterState = await page.$eval(sel, (el) => ({
+                text: (el.innerText || el.textContent || '').trim(),
+                className: el.className,
+                disabled: el.disabled,
+                ariaLabel: el.getAttribute('aria-label'),
+                dataTestId: el.getAttribute('data-testid')
+              })).catch(() => null);
+
+              this.logger.info({ buttonAfter: afterState, selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Button state AFTER click — checking for changes`);
+
+              // Verify the button state changed (indicates meal was selected)
+              const stateChanged = beforeState && afterState && (
+                beforeState.text !== afterState.text ||
+                beforeState.className !== afterState.className ||
+                beforeState.disabled !== afterState.disabled
+              );
+
+              if (stateChanged) {
+                this.logger.info({ stateChange: { before: beforeState, after: afterState }, passenger: mealSelectionAttempt }, `✅ [Step 2.5] MEAL SELECTION VERIFIED — button state changed for passenger ${mealSelectionAttempt}`);
+                mealSelected = true;
+                mealButtonInfo = { beforeState, afterState, selector: sel };
+              } else {
+                this.logger.warn({ beforeState, afterState, passenger: mealSelectionAttempt }, `⚠️ [Step 2.5] Button state didn't change — meal may not be selected for passenger ${mealSelectionAttempt}`);
+                mealSelected = true;  // Still continue, even if state didn't change visibly
+              }
+              break;
+            }
+          } catch (mealErr) {
+            this.logger.debug({ err: mealErr.message, selector: sel }, `_handleCheckInFlow: [Step 2.5] Meal selector failed`);
+          }
+        }
+
+        if (!mealSelected) {
+          this.logger.warn({ passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] No meal button found for passenger ${mealSelectionAttempt} — continuing`);
+        } else {
+          this.logger.info({ mealButtonInfo, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Meal selection action complete for passenger ${mealSelectionAttempt}`);
+        }
+
+        // ┌─ DETECT IF CAROUSEL/TABS NEEDED ─────────────────────────────────────
+        // │ Purpose: Check if current modal has carousel or tabs
+        // │ Only navigate if carousel/tabs are actually present
+        // │ For most bookings, meal popup shows meals directly (no carousel)
+        // └──────────────────────────────────────────────────────────────────────
+        const hasCarousel = await page.$('[class*="swiper"]').catch(() => null);
+        const hasTab = await page.$('[class*="tab"]').catch(() => null);
+
+        this.logger.info({ hasCarousel: !!hasCarousel, hasTab: !!hasTab, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Modal structure check — carousel: ${!!hasCarousel}, tabs: ${!!hasTab}`);
+
+        // Only navigate carousel if it exists AND we haven't selected a meal yet
+        if (hasCarousel && !mealSelected) {
+          try {
+            const carouselSelectors = [
+              'div.swiper-slide-next',
+              'div.swiper-slide-next span',
+              '[class*="swiper"] button[class*="next"]',
+              'button[class*="slide-next"]'
+            ];
+
+            for (const sel of carouselSelectors) {
+              const carousel = await page.$(sel).catch(() => null);
+              if (carousel) {
+                this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Carousel button FOUND — clicking to navigate to Meals section`);
+                await page.click(sel);
+                await randomDelay(600, 1000);
+                this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Carousel navigation clicked — trying meal selection again`);
+
+                // Try meal selection again after carousel navigation
+                for (const mealSel of mealSelectors) {
+                  try {
+                    const mealBtn = await page.$(mealSel).catch(() => null);
+                    if (mealBtn) {
+                      this.logger.info({ selector: mealSel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Meal button FOUND after carousel navigation`);
+                      await page.$eval(mealSel, (el) => {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }).catch(() => null);
+                      await randomDelay(800, 1200);
+                      await page.click(mealSel);
+                      await randomDelay(1200, 1500);
+                      mealSelected = true;
+                      this.logger.info({ selector: mealSel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Meal selected after carousel navigation`);
+                      break;
+                    }
+                  } catch (err) {
+                    this.logger.debug({ err: err.message }, `_handleCheckInFlow: [Step 2.5] Meal selection after carousel failed`);
+                  }
+                }
+                break;
+              }
+            }
+          } catch (carouselErr) {
+            this.logger.debug({ err: carouselErr.message }, `_handleCheckInFlow: [Step 2.5] Carousel navigation failed (non-fatal)`);
+          }
+        }
+
+        // Only click Meals tab if it exists AND meal still not selected
+        if (hasTab && !mealSelected) {
+          try {
+            const mealsTabSelectors = [
+              '::-p-aria(Meals)',
+              'button::-p-text(Meals)',
+              '[class*="tab"][aria-label*="Meals"]',
+              'div.skyplus-tab__body div:nth-of-type(3)'
+            ];
+
+            for (const sel of mealsTabSelectors) {
+              const tab = await page.$(sel).catch(() => null);
+              if (tab) {
+                this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] "Meals" tab FOUND — clicking to access meals`);
+                await page.click(sel);
+                await randomDelay(800, 1200);
+                this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] "Meals" tab clicked — trying meal selection`);
+
+                // Try meal selection again after tab click
+                for (const mealSel of mealSelectors) {
+                  try {
+                    const mealBtn = await page.$(mealSel).catch(() => null);
+                    if (mealBtn) {
+                      this.logger.info({ selector: mealSel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Meal button FOUND after tab click`);
+                      await page.$eval(mealSel, (el) => {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }).catch(() => null);
+                      await randomDelay(800, 1200);
+                      await page.click(mealSel);
+                      await randomDelay(1200, 1500);
+                      mealSelected = true;
+                      this.logger.info({ selector: mealSel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Meal selected after tab click`);
+                      break;
+                    }
+                  } catch (err) {
+                    this.logger.debug({ err: err.message }, `_handleCheckInFlow: [Step 2.5] Meal selection after tab click failed`);
+                  }
+                }
+                break;
+              }
+            }
+          } catch (tabErr) {
+            this.logger.debug({ err: tabErr.message }, `_handleCheckInFlow: [Step 2.5] Meals tab click failed (non-fatal)`);
+          }
+        }
+
+        // Wait for modal to settle
+        await randomDelay(1500, 2000);
+
+        // Click Next to proceed or go to next passenger
+        const nextSelectors = [
+          'div.fare-summary-actions button',
+          'button::-p-text(Next)',
+          'button[class*="next"]'
+        ];
+
+        let nextClicked = false;
+
+        for (const sel of nextSelectors) {
+          try {
+            const nextBtn = await page.$(sel).catch(() => null);
+            if (nextBtn) {
+              this.logger.info({ selector: sel, passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Next button FOUND — clicking for passenger ${mealSelectionAttempt}`);
+              const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
+              await page.click(sel);
+              await navPromise;
+              await randomDelay(1500, 2500);
+
+              nextClicked = true;
+              this.logger.info({ selector: sel, passenger: mealSelectionAttempt, navigationComplete: true }, `_handleCheckInFlow: [Step 2.5] Next button clicked and page navigated`);
+              break;
+            }
+          } catch (nextErr) {
+            this.logger.debug({ err: nextErr.message, selector: sel }, `_handleCheckInFlow: [Step 2.5] Next button click failed`);
+          }
+        }
+
+        if (!nextClicked) {
+          this.logger.warn({ passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Next button not found — exiting meal loop`);
+          break;
+        }
+
+        this.logger.info({ passenger: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] Meal complete for passenger ${mealSelectionAttempt} — checking for next`);
+      }
+
+      this.logger.info({ totalPassengers: mealSelectionAttempt }, `_handleCheckInFlow: [Step 2.5] MEAL SELECTION COMPLETE — processed ${mealSelectionAttempt} passenger(s)`);
+
+      // Wait for page to settle after meal selection loop completes
+      await randomDelay(2000, 3000);
+      this.logger.info('_handleCheckInFlow: [Step 2.5→3] Page settling after meal selection complete');
+
+      // ┌─ STEP 3: Validate elements exist BEFORE clicking ─────────────────────
+      // │ Check if Second Next button exists
+      // │ If NOT found → Throw error immediately (don't click anything)
+      // └──────────────────────────────────────────────────────────────────────
+      this.logger.info('_handleCheckInFlow: [Step 3] VALIDATING if Second Next button exists (checking ALL selectors at once)');
       const step3Selectors = ['div.fare-summary-actions button', 'button::-p-text(Next)'];
-      for (const sel of step3Selectors) {
-        const elem = await page.$(sel).catch(() => null);
-        if (elem) {
-          const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
-          await page.click(sel);
-          await navPromise;
-          await randomDelay(2000, 3000);
-          this.logger.info({ selector: sel }, '_handleCheckInFlow: [Step 3] Second Next clicked');
-          break;
+
+      // Check ALL selectors in ONE condition
+      const step3Result = await page.evaluate((selectors) => {
+        for (const sel of selectors) {
+          const elem = document.querySelector(sel);
+          if (elem) {
+            return {
+              found: true,
+              selector: sel,
+              tag: elem.tagName,
+              text: (elem.innerText || elem.textContent || '').slice(0, 100),
+              className: elem.className,
+              id: elem.id,
+              boundingBox: elem.getBoundingClientRect().toJSON()
+            };
+          }
         }
+        return { found: false };
+      }, step3Selectors).catch(() => ({ found: false }));
+
+      if (!step3Result.found) {
+        this.logger.error({ selectors: step3Selectors, url: page.url() }, '❌ [Step 3] Second Next button NOT FOUND on any selector — calling retry immediately');
+        throw new Error('checkin_error_failed_automation: [Step 3] Second Next button not found on page — wrong page state');
       }
 
-      // Step 4: Click container div
-      this.logger.info('_handleCheckInFlow: [Step 4] clicking container div');
+      this.logger.info({
+        selector: step3Result.selector,
+        elementInfo: step3Result,
+        url: page.url()
+      }, '✓ [Step 3] Second Next button FOUND — clicking this element');
+
+      const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
+      await page.click(step3Result.selector);
+      await navPromise;
+      await randomDelay(2000, 3000);
+      this.logger.info({ selector: step3Result.selector, elementInfo: step3Result, navigationComplete: true }, '✓ [Step 3] Element clicked and page navigated');
+
+      // ┌─ STEP 4: Validate elements exist BEFORE clicking ─────────────────────
+      // │ Check if container div exists
+      // │ If NOT found → Throw error immediately (don't click anything)
+      // └──────────────────────────────────────────────────────────────────────
+      this.logger.info('_handleCheckInFlow: [Step 4] VALIDATING if container div exists (checking ALL selectors at once)');
       const step4Selectors = ['#container-19d4e06e49 > div:nth-of-type(1) > div', '[id*="container"]'];
-      for (const sel of step4Selectors) {
-        const elem = await page.$(sel).catch(() => null);
-        if (elem) {
-          await randomDelay(600, 700);
-          await page.click(sel);
-          await randomDelay(1500, 2500);
-          this.logger.info({ selector: sel }, '_handleCheckInFlow: [Step 4] Container clicked');
-          break;
+
+      // Check ALL selectors in ONE condition
+      const step4Result = await page.evaluate((selectors) => {
+        for (const sel of selectors) {
+          const elem = document.querySelector(sel);
+          if (elem) {
+            return {
+              found: true,
+              selector: sel,
+              tag: elem.tagName,
+              text: (elem.innerText || elem.textContent || '').slice(0, 100),
+              className: elem.className,
+              id: elem.id,
+              role: elem.getAttribute('role'),
+              boundingBox: elem.getBoundingClientRect().toJSON()
+            };
+          }
         }
+        return { found: false };
+      }, step4Selectors).catch(() => ({ found: false }));
+
+      if (!step4Result.found) {
+        this.logger.error({ selectors: step4Selectors, url: page.url() }, '❌ [Step 4] Container div NOT FOUND on any selector — calling retry immediately');
+        throw new Error('checkin_error_failed_automation: [Step 4] Container div not found on page — wrong page state');
       }
+
+      this.logger.info({
+        selector: step4Result.selector,
+        elementInfo: step4Result,
+        url: page.url()
+      }, '✓ [Step 4] Container div FOUND — clicking this element');
+
+      await randomDelay(600, 700);
+      await page.click(step4Result.selector);
+      await randomDelay(1500, 2500);
+      this.logger.info({ selector: step4Result.selector, elementInfo: step4Result }, '✓ [Step 4] Container element clicked');
 
       // Wait for page to fully load
       await randomDelay(3000, 4000);
@@ -1528,7 +2005,7 @@ class IndigoAirline extends BaseAirline {
         const form = document.querySelector('form');
         if (form) form.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }).catch(() => null);
-      await randomDelay(2000, 3000);
+      await randomDelay(1200, 1800); // Reduced from 2000-3000ms
 
       // ┌─ PAGE 1 VALIDATION: passenger-details.html ─────────────────────────
       // │ Purpose: Collect passenger contact details (mobile + email)
@@ -1599,7 +2076,7 @@ class IndigoAirline extends BaseAirline {
           expected_url: 'passenger-details.html',
           actual_url: currentUrl2
         }, '❌ [Step 5] WRONG PAGE: Not on passenger-details.html — will trigger retry');
-        throw new Error('_handleCheckInFlow: [Step 5] Wrong page state - expected passenger-details.html');
+        throw new Error('checkin_error_failed_automation: [Step 5] Wrong page state - expected passenger-details.html');
       }
 
       // FIELD VALIDATION: Check if mobile field exists (do NOT wait for it)
@@ -1623,7 +2100,7 @@ class IndigoAirline extends BaseAirline {
           tried_selectors: step5Selectors,
           url: currentUrl2
         }, '❌ [Step 5] REQUIRED FIELD NOT FOUND: Mobile input field missing from passenger-details page — will trigger retry');
-        throw new Error('_handleCheckInFlow: [Step 5] Mobile input field not found on passenger-details page');
+        throw new Error('checkin_error_failed_automation: [Step 5] Mobile input field not found on passenger-details page');
       }
 
       this.logger.info({
@@ -1647,18 +2124,18 @@ class IndigoAirline extends BaseAirline {
             const el = document.querySelector(sel);
             if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }, sel).catch(() => null);
-          await randomDelay(800, 1200);
+          await randomDelay(500, 800); // Reduced from 800-1200ms
 
           // Click field
           await page.click(sel);
-          await randomDelay(600, 900);
+          await randomDelay(400, 600); // Reduced from 600-900ms
           this.logger.info({ selector: sel }, '_handleCheckInFlow: [Step 5] Mobile field clicked and focused');
 
           // Clear field with triple-click and delete
           await page.click(sel, { clickCount: 3 });
           await randomDelay(200, 400);
           await page.keyboard.press('Delete');
-          await randomDelay(300, 500);
+          await randomDelay(200, 300); // Reduced from 300-500ms
 
           // Verify field is cleared
           await page.$eval(sel, (input) => {
@@ -1666,15 +2143,15 @@ class IndigoAirline extends BaseAirline {
             input.dispatchEvent(new Event('input', { bubbles: true }));
             input.dispatchEvent(new Event('change', { bubbles: true }));
           }, null);
-          await randomDelay(500, 800);
+          await randomDelay(300, 500); // Reduced from 500-800ms
 
-          // Step 6: Fill mobile character by character with SLOWER delays
-          this.logger.info({ mobile, length: mobile.length }, '_handleCheckInFlow: [Step 6] typing mobile number char-by-char (SLOW)');
+          // Step 6: Fill mobile character by character with optimized delays
+          this.logger.info({ mobile, length: mobile.length }, '_handleCheckInFlow: [Step 6] typing mobile number char-by-char');
           for (let i = 0; i < mobile.length; i++) {
-            await page.type(sel, mobile[i], { delay: 150 });  // 150ms per char
-            await randomDelay(100, 250);  // 100-250ms between chars
+            await page.type(sel, mobile[i], { delay: 100 });  // Reduced from 150ms per char
+            await randomDelay(50, 150);  // Reduced from 100-250ms between chars
           }
-          await randomDelay(1500, 2500);
+          await randomDelay(800, 1200); // Reduced from 1500-2500ms
 
           // Verify value was entered and dispatch events
           await page.$eval(sel, (input) => {
@@ -1748,7 +2225,7 @@ class IndigoAirline extends BaseAirline {
           tried_selectors: step7Selectors,
           url: currentUrl2
         }, '❌ [Step 7] REQUIRED FIELD NOT FOUND: Email input field missing from passenger-details page — will trigger retry');
-        throw new Error('_handleCheckInFlow: [Step 7] Email input field not found on passenger-details page');
+        throw new Error('checkin_error_failed_automation: [Step 7] Email input field not found on passenger-details page');
       }
 
       this.logger.info({
@@ -1773,18 +2250,18 @@ class IndigoAirline extends BaseAirline {
             const el = document.querySelector(sel);
             if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }, sel).catch(() => null);
-          await randomDelay(800, 1200);
+          await randomDelay(500, 800); // Reduced from 800-1200ms
 
           // Click field
           await page.click(sel);
-          await randomDelay(600, 900);
+          await randomDelay(400, 600); // Reduced from 600-900ms
           this.logger.info({ selector: sel }, '_handleCheckInFlow: [Step 7] Email field clicked and focused');
 
           // Clear field with triple-click and delete
           await page.click(sel, { clickCount: 3 });
           await randomDelay(200, 400);
           await page.keyboard.press('Delete');
-          await randomDelay(300, 500);
+          await randomDelay(200, 300); // Reduced from 300-500ms
 
           // Verify field is cleared
           await page.$eval(sel, (input) => {
@@ -1792,15 +2269,15 @@ class IndigoAirline extends BaseAirline {
             input.dispatchEvent(new Event('input', { bubbles: true }));
             input.dispatchEvent(new Event('change', { bubbles: true }));
           }, null);
-          await randomDelay(500, 800);
+          await randomDelay(300, 500); // Reduced from 500-800ms
 
-          // Step 8: Fill email character by character with SLOWER delays
-          this.logger.info({ email, length: email.length }, '_handleCheckInFlow: [Step 8] typing email char-by-char (SLOW)');
+          // Step 8: Fill email character by character with optimized delays
+          this.logger.info({ email, length: email.length }, '_handleCheckInFlow: [Step 8] typing email char-by-char');
           for (let i = 0; i < email.length; i++) {
-            await page.type(sel, email[i], { delay: 150 });  // 150ms per char
-            await randomDelay(100, 250);  // 100-250ms between chars
+            await page.type(sel, email[i], { delay: 100 });  // Reduced from 150ms per char
+            await randomDelay(50, 150);  // Reduced from 100-250ms between chars
           }
-          await randomDelay(1500, 2500);
+          await randomDelay(800, 1200); // Reduced from 1500-2500ms
 
           // Verify value was entered and dispatch events
           await page.$eval(sel, (input) => {
@@ -1826,6 +2303,74 @@ class IndigoAirline extends BaseAirline {
       }
       if (!step7Done) {
         this.logger.warn({ attempted: step7Selectors.length, url: page.url() }, 'TRACE [Step 7]: Email input field NOT FOUND after all attempts');
+      }
+
+      // ┌─ STEP 8: MULTI-PASSENGER — Click "Copy for all passengers" (if present) ──
+      // │ Page: passenger-details.html (still on same page)
+      // │ When: Multi-passenger bookings only
+      // │ What: Auto-fill remaining passengers with same mobile/email
+      // │
+      // │ Selector: Multiple options (ID, class, text-based, position-based)
+      // │   - '#copy-for-all-checkbox' (ID-based, most reliable)
+      // │   - 'label:has(input[type="checkbox"])' (contains checkbox)
+      // │   - '::-p-text(Copy for all)' (text-based)
+      // │   - 'div.col-12 label' (position-based fallback)
+      // │
+      // │ Behavior:
+      // │   - If found: Click and wait
+      // │   - If NOT found: Non-fatal, continue (single-passenger booking)
+      // │
+      // │ Non-fatal: Many bookings don't have this (single passenger)
+      // └────────────────────────────────────────────────────────────────────
+      this.logger.info('_handleCheckInFlow: [Step 8] checking for "Copy for all passengers" checkbox (multi-passenger case)');
+
+      const copyForAllSelectors = [
+        '#copy-for-all-checkbox',                        // ID-based (most reliable)
+        'input[type="checkbox"][aria-label*="Copy"]',    // Checkbox with aria-label
+        'label:has(input[id*="copy"])',                  // Label containing copy checkbox
+        '::-p-text(Copy for all)',                       // Text-based matcher
+        'div.col-12 label:nth-of-type(1)',               // Position-based (if in 1st position)
+        'div:nth-of-type(4) > label'                     // Alternative position
+      ];
+
+      let copyForAllFound = false;
+      for (let i = 0; i < copyForAllSelectors.length; i++) {
+        const sel = copyForAllSelectors[i];
+        this.logger.debug({ selector: sel, attempt: i + 1, total: copyForAllSelectors.length }, '_handleCheckInFlow: [Step 8] trying "Copy for all passengers" selector');
+
+        const elem = await page.$(sel).catch(() => null);
+        if (elem) {
+          const isVisible = await page.evaluate((sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          }, sel).catch(() => false);
+
+          if (isVisible) {
+            this.logger.info({ selector: sel }, '✅ [Step 8] "Copy for all passengers" checkbox FOUND and VISIBLE — clicking');
+
+            // Scroll to element
+            await page.$eval(sel, (el) => {
+              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }).catch(() => null);
+            await randomDelay(300, 500);
+
+            // Click the checkbox/label
+            await page.click(sel);
+            await randomDelay(300, 500);
+
+            copyForAllFound = true;
+            this.logger.info({ selector: sel }, '✓ [Step 8] "Copy for all passengers" checkbox clicked successfully');
+            break;
+          } else {
+            this.logger.debug({ selector: sel }, '_handleCheckInFlow: [Step 8] selector found but not visible, trying next');
+          }
+        }
+      }
+
+      if (!copyForAllFound) {
+        this.logger.warn({ tried: copyForAllSelectors.length }, '_handleCheckInFlow: [Step 8] "Copy for all passengers" checkbox NOT found (non-fatal) — single passenger or already filled, continuing');
       }
 
       // ┌─ STEP 9-10: PAGE 1 ACTION — Click Agreement Checkboxes ──────────────
@@ -1930,14 +2475,14 @@ class IndigoAirline extends BaseAirline {
           await page.evaluate(() => {
             window.scrollBy(0, window.innerHeight);
           });
-          await randomDelay(1500, 2500);
+          await randomDelay(1000, 1500); // Reduced from 1500-2500ms
 
           // HUMAN BEHAVIOR: Step 2 - Scroll BACK to center the button at exact position
           this.logger.info({ step: 11, action: 'scroll-center' }, '👆 [Step 11] Scrolling BACK to center button at exact position');
           await page.$eval(sel, (el) => {
             el.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }).catch(() => null);
-          await randomDelay(2000, 3500);
+          await randomDelay(1200, 1800); // Reduced from 2000-3500ms
 
           // HUMAN BEHAVIOR: Step 3 - Perform action at exact position
           this.logger.info({ step: 11, action: 'mouse-movement' }, '🖱️ [Step 11] Performing mouse movements around button');
@@ -1952,15 +2497,15 @@ class IndigoAirline extends BaseAirline {
               const moveY = Math.round(boxCoords.y + boxCoords.height / 2 + offsetY);
               this.logger.debug({ step: 11, move: m + 1, x: moveX, y: moveY }, '🖱️ [Step 11] Mouse move to coords');
               await page.mouse.move(moveX, moveY);
-              await randomDelay(600, 1100);
+              await randomDelay(600, 1100); // Keep this (mouse movement feels natural)
             }
-            await randomDelay(800, 1300);
+            await randomDelay(600, 1000); // Reduced from 800-1300ms
           }
 
           // Hover over button
           this.logger.info({ step: 11, action: 'hover' }, '🖱️ [Step 11] Hovering over Next button');
           await page.hover(sel).catch(() => {});
-          await randomDelay(700, 1200);
+          await randomDelay(500, 900); // Reduced from 700-1200ms
 
           // Click the button
           this.logger.info({ step: 11, action: 'click', selector: sel, url_before: page.url() }, '🔘 [Step 11] CLICKING Next button to navigate to seat page');
@@ -1972,9 +2517,9 @@ class IndigoAirline extends BaseAirline {
           const urlAfter = page.url();
           this.logger.info({ step: 11, action: 'navigation-complete', url_after: urlAfter }, '✓ [Step 11] Navigation to seat selection page completed');
 
-          // HUMAN BEHAVIOR: Wait after navigation
+          // HUMAN BEHAVIOR: Wait after navigation (page should be loaded via waitForNavigation)
           this.logger.info({ step: 11, action: 'wait-after-nav' }, '⏱️ [Step 11] Waiting after navigation for seat page to load');
-          await randomDelay(3000, 5000);
+          await randomDelay(1500, 2500); // Reduced from 3000-5000ms (networkidle2 already waits)
 
           // Check for error popup after navigation
           const hadError = await this._dismissErrorPopupInCheckIn(page);
@@ -1994,39 +2539,116 @@ class IndigoAirline extends BaseAirline {
 
       if (!step11Done) {
         this.logger.error({ step: 11, status: 'FAILED', attempted_selectors: step11Selectors.length, url: page.url() }, '❌ [Step 11] Next button NOT FOUND after trying all selectors — will trigger retry');
-        throw new Error('_handleCheckInFlow: [Step 11] Next button not found in footer after all attempts');
+        throw new Error('checkin_error_failed_automation: [Step 11] Next button not found in footer after all attempts');
       }
 
-      // ┌─ STEP 12: PAGE 2 ACTION — Select Seat (Auto-select first available) ──
-      // │ Page: add-on-seat-selection-checkin.html#seat (seat selection page)
-      // │ What: Select a seat for the passenger (auto-select first available)
+      // ┌─ STEP 12: POPUP HANDLER — "Skip seat" button (appears after Next click) ─
+      // │ When: ONLY after Step 11 (Next button) is clicked
+      // │ Popup: A popup with "Skip seat" option may appear on seat selection page
+      // │ What: If popup shows "Skip seat" option, click it to bypass seat selection
       // │
-      // │ Selector: div.col-9 label (seat option in the main column)
+      // │ This is a POPUP that appears ONLY in certain cases:
+      // │   - Multi-segment bookings
+      // │   - When seat is pre-allocated
+      // │   - When user chooses to skip seat selection
+      // │
+      // │ Selectors (in priority order):
+      // │   1. '::-p-aria(Skip seat)' - ARIA label (best match)
+      // │   2. 'button::-p-text(Skip seat)' - Text-based
+      // │   3. 'div:nth-of-type(2) > button' - Position-based (2nd div button)
+      // │   4. 'button[aria-label*="skip"]' - Attribute-based
       // │
       // │ Behavior:
-      // │   - Find first available seat label (div.col-9 > label)
-      // │   - Click the seat to select it
-      // │   - Wait for selection to be processed (1-1.5s)
+      // │   - If "Skip seat" POPUP found: Click and continue (bypass seat selection)
+      // │   - If "Skip seat" NOT found: Continue to normal seat selection (Step 12b)
       // │
-      // │ Note: This step usually has a default seat pre-selected
-      // │       We just confirm the selection by clicking the label
-      // │       Failure to find seat is logged as warning (non-fatal)
-      // │
-      // │ After seat selection:
-      // │   - Page shows boarding pass preview
-      // │   - "Agree and Continue" button becomes available
+      // │ Non-fatal: Most bookings don't show this popup - safe to skip
       // └────────────────────────────────────────────────────────────────────
-      this.logger.info('_handleCheckInFlow: [Step 12] clicking seat selection');
-      this.logger.info({ url: page.url() }, 'TRACE [Step 12]: Current page before seat selection');
-      const step12Selector = 'div.col-9 label';
-      const elem12 = await page.$(step12Selector).catch(() => null);
-      if (elem12) {
-        this.logger.info({ selector: step12Selector }, 'TRACE [Step 12]: Seat selection label found');
-        await page.click(step12Selector);
-        await randomDelay(1000, 1500);
-        this.logger.info({ selector: step12Selector }, '_handleCheckInFlow: [Step 12] Seat selection clicked');
+      this.logger.info('_handleCheckInFlow: [Step 12a] checking for "Skip seat" POPUP (appears after Next click)');
+
+      const skipSeatSelectors = [
+        '::-p-aria(Skip seat)',                   // ARIA label (best match)
+        'button::-p-text(Skip seat)',             // Text-based
+        'button[aria-label*="skip" i]',           // Aria attribute (case-insensitive)
+        'div:nth-of-type(2) > button',            // Position-based (2nd div button)
+        'button:has-text("Skip")',                // Has-text selector
+        '[class*="skip"]'                         // Class-based fallback
+      ];
+
+      let skipSeatFound = false;
+      for (let i = 0; i < skipSeatSelectors.length; i++) {
+        const sel = skipSeatSelectors[i];
+        this.logger.debug({ selector: sel, attempt: i + 1, total: skipSeatSelectors.length }, '_handleCheckInFlow: [Step 12a] trying "Skip seat" selector');
+
+        const elem = await page.$(sel).catch(() => null);
+        if (elem) {
+          const isVisible = await page.evaluate((sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          }, sel).catch(() => false);
+
+          if (isVisible) {
+            this.logger.info({ selector: sel }, '✅ [Step 12a] "Skip seat" button FOUND and VISIBLE — clicking');
+
+            // Scroll to button
+            await page.$eval(sel, (el) => {
+              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }).catch(() => null);
+            await randomDelay(300, 500);
+
+            // Click button and wait for navigation
+            const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
+            await page.click(sel);
+            await navPromise;
+            await randomDelay(1000, 2000);
+
+            skipSeatFound = true;
+            this.logger.info({ selector: sel, newUrl: page.url() }, '✓ [Step 12a] "Skip seat" button clicked successfully — navigated past seat selection');
+            break;
+          } else {
+            this.logger.debug({ selector: sel }, '_handleCheckInFlow: [Step 12a] selector found but not visible, trying next');
+          }
+        }
+      }
+
+      if (!skipSeatFound) {
+        this.logger.info({ tried: skipSeatSelectors.length }, '_handleCheckInFlow: [Step 12a] "Skip seat" POPUP NOT found (non-fatal) — proceeding to normal seat selection');
+
+        // ┌─ STEP 12b: PAGE 2 ACTION — Select Seat (if "Skip seat" popup not shown) ─
+        // │ Page: add-on-seat-selection-checkin.html#seat (seat selection page)
+        // │ What: Select a seat for the passenger (auto-select first available)
+        // │
+        // │ Selector: div.col-9 label (seat option in the main column)
+        // │
+        // │ Behavior:
+        // │   - Find first available seat label (div.col-9 > label)
+        // │   - Click the seat to select it
+        // │   - Wait for selection to be processed (1-1.5s)
+        // │
+        // │ Note: This step usually has a default seat pre-selected
+        // │       We just confirm the selection by clicking the label
+        // │       Failure to find seat is logged as warning (non-fatal)
+        // │
+        // │ After seat selection:
+        // │   - Page shows boarding pass preview
+        // │   - "Agree and Continue" button becomes available
+        // └────────────────────────────────────────────────────────────────────
+        this.logger.info('_handleCheckInFlow: [Step 12b] clicking seat selection');
+        this.logger.info({ url: page.url() }, 'TRACE [Step 12b]: Current page before seat selection');
+        const step12Selector = 'div.col-9 label';
+        const elem12 = await page.$(step12Selector).catch(() => null);
+        if (elem12) {
+          this.logger.info({ selector: step12Selector }, 'TRACE [Step 12b]: Seat selection label found');
+          await page.click(step12Selector);
+          await randomDelay(1000, 1500);
+          this.logger.info({ selector: step12Selector }, '_handleCheckInFlow: [Step 12b] Seat selection clicked');
+        } else {
+          this.logger.warn({ selector: step12Selector }, 'TRACE [Step 12b]: Seat selection label not found');
+        }
       } else {
-        this.logger.warn({ selector: step12Selector }, 'TRACE [Step 12]: Seat selection label not found');
+        this.logger.info('_handleCheckInFlow: [Step 12b] SKIPPED — "Skip seat" popup was clicked successfully, seat selection not needed');
       }
 
       // ┌─ STEP 13: PAGE 2 → PAGE 3 FINAL — Click "Agree and Continue" ────────
@@ -2107,7 +2729,7 @@ class IndigoAirline extends BaseAirline {
             await page.evaluate(() => {
               window.scrollBy(0, window.innerHeight / 2);
             });
-            await randomDelay(1500, 2500);
+            await randomDelay(1000, 1500); // Reduced from 1500-2500ms
 
             // HUMAN BEHAVIOR: Step 2 - Scroll BACK to center the button at exact position
             this.logger.info({ step: 13, action: 'scroll-center' }, '👆 [Step 13] Scrolling BACK to center button at exact position');
@@ -2117,7 +2739,7 @@ class IndigoAirline extends BaseAirline {
                 el.scrollIntoView({ behavior: 'smooth', block: 'center' });
               }
             }, sel).catch(() => null);
-            await randomDelay(2000, 3500);
+            await randomDelay(1200, 1800); // Reduced from 2000-3500ms
 
             // HUMAN BEHAVIOR: Step 3 - Perform action at exact position
             this.logger.info({ step: 13, action: 'mouse-movement' }, '🖱️ [Step 13] Performing mouse movements around button (FINAL)');
@@ -2207,7 +2829,7 @@ class IndigoAirline extends BaseAirline {
           url: page.url(),
           attempt: retryDepth + 1
         }, '❌ [Step 13] "Agree and Continue" button NOT FOUND/CLICKABLE after trying all selectors — will trigger retry');
-        throw new Error('_handleCheckInFlow: [Step 13] "Agree and Continue" button not found after all attempts');
+        throw new Error('checkin_error_failed_automation: [Step 13] "Agree and Continue" button not found after all attempts');
       }
 
       this.logger.info('_handleCheckInFlow: all steps completed successfully');
@@ -2254,7 +2876,45 @@ class IndigoAirline extends BaseAirline {
 
         // Retry the entire flow
         if (retryDepth < MAX_FLOW_RETRIES - 1) {
-          this.logger.info(`_handleCheckInFlow: RETRY after popup — attempt ${retryDepth + 2}/${MAX_FLOW_RETRIES}`);
+          this.logger.warn({
+            attempt: retryDepth + 2,
+            maxAttempts: MAX_FLOW_RETRIES,
+            reason: 'error popup detected during flow',
+            mobile,
+            email,
+            url: page.url()
+          }, `RETRY MECHANISM #3a: Error Popup During Flow (attempt ${retryDepth + 2}/${MAX_FLOW_RETRIES}) — navigate to form and retry with same parameters`);
+
+          // ┌─ NAVIGATE BACK TO BASE URL ───────────────────────────────────────
+          // │ When error popup detected, must reset to clean form state
+          // │ Navigate to base URL → Re-enter PNR/email → Retry check-in flow
+          // └────────────────────────────────────────────────────────────────────
+          try {
+            await page.goto('https://www.goindigo.in/web-check-in.html', {
+              waitUntil: 'networkidle2', timeout: 60000,
+            });
+          } catch (e) {
+            this.logger.error({
+              err: e.message,
+              reason: 'error popup retry — navigation to base form failed'
+            }, '_handleCheckInFlow: RETRY #3a navigation failed');
+            throw e;
+          }
+
+          // Strip URL parameters added by IndiGo's SPA
+          const urlAfterPopupRetry = page.url();
+          if (urlAfterPopupRetry.includes('?')) {
+            const urlObj = new URL(urlAfterPopupRetry);
+            await page.goto(urlObj.origin + urlObj.pathname, {
+              waitUntil: 'networkidle2', timeout: 15000
+            }).catch(() => {});
+            await randomDelay(1000, 2000);
+          }
+
+          // Re-enter booking with stored PNR/lastName
+          await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
+
+          // Retry check-in flow with original mobile/email
           return this._handleCheckInFlow(page, mobile, email, retryDepth + 1);
         }
         // If retries exhausted, throw error with proper tag
@@ -2269,13 +2929,72 @@ class IndigoAirline extends BaseAirline {
           attempt: retryDepth + 1,
           nextRetry: retryDepth + 2,
           maxAttempts: MAX_FLOW_RETRIES,
-          reason: isFieldNotFound ? 'required field not found' : isNavigationTimeout ? 'navigation timeout' : 'form error'
-        }, `_handleCheckInFlow: RETRY — returning to check-in button and retrying (${retryDepth + 2}/${MAX_FLOW_RETRIES})`);
+          mobile: !!mobile,
+          email: !!email,
+          reason: isFieldNotFound ? 'required field not found' : isNavigationTimeout ? 'navigation timeout' : 'form error',
+          errorDetails: errMsg.slice(0, 200)
+        }, `RETRY MECHANISM #3b: Check-in Flow Field Not Found (attempt ${retryDepth + 2}/${MAX_FLOW_RETRIES}) — navigate to form and retry with same params`);
 
         // Wait before retry
         await randomDelay(2000, 3000);
 
-        // Retry the entire flow
+        // ┌─ NAVIGATE BACK TO BASE URL and strip IndiGo's parameters ──────────
+        // │ When retrying _handleCheckInFlow internally, must go to clean base URL
+        // │ Otherwise page stays on parameterized URL which loads ads section
+        // └──────────────────────────────────────────────────────────────────────
+        this.logger.info({
+          retryDepth: retryDepth + 1,
+          maxAttempts: MAX_FLOW_RETRIES,
+          mobileParameter: !!mobile,
+          emailParameter: !!email,
+          currentUrl: page.url(),
+          action: 'navigating to clean base URL'
+        }, `_handleCheckInFlow: RETRY STEP 1 (attempt ${retryDepth + 2}/${MAX_FLOW_RETRIES}) — navigate to clean base URL`);
+
+        await page.goto('https://www.goindigo.in/web-check-in.html', {
+          waitUntil: 'networkidle2', timeout: 60000,
+        }).catch(e => {
+          this.logger.error({
+            err: e.message,
+            retryDepth: retryDepth + 1,
+            url: 'https://www.goindigo.in/web-check-in.html'
+          }, '_handleCheckInFlow retry: navigation to base URL failed');
+          throw e;
+        });
+
+        // Strip URL parameters added by IndiGo's SPA
+        const handleRetryUrl = page.url();
+        if (handleRetryUrl.includes('?')) {
+          const urlObj = new URL(handleRetryUrl);
+          this.logger.warn({
+            parameters: Array.from(urlObj.searchParams.keys()).join(', ')
+          }, '_handleCheckInFlow retry: IndiGo added parameters — stripping them');
+
+          await page.evaluate(() => {
+            window.history.replaceState({}, document.title, window.location.origin + window.location.pathname);
+          });
+
+          await randomDelay(1000, 2000);
+          this.logger.info({ cleanUrl: page.url() }, '_handleCheckInFlow retry: parameters stripped');
+        }
+
+        // Call findBooking() to re-enter the booking
+        this.logger.info({
+          step: 'RETRY STEP 2',
+          pnr: this._lastPnr,
+          lastNameStored: !!this._lastLastName,
+          action: 'Re-entering booking details'
+        }, `_handleCheckInFlow: RETRY STEP 2 (attempt ${retryDepth + 2}/${MAX_FLOW_RETRIES}) — calling findBooking`);
+        await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
+
+        // Retry the entire flow from scratch with original parameters
+        this.logger.info({
+          step: 'RETRY STEP 3',
+          retryDepth: retryDepth + 1,
+          mobileStored: !!mobile,
+          emailStored: !!email,
+          action: 'Retrying complete flow'
+        }, `_handleCheckInFlow: RETRY STEP 3 (attempt ${retryDepth + 2}/${MAX_FLOW_RETRIES}) — retrying complete flow with original mobile/email`);
         return this._handleCheckInFlow(page, mobile, email, retryDepth + 1);
       }
 
@@ -2327,6 +3046,27 @@ class IndigoAirline extends BaseAirline {
       throw err;
     }
 
+    // Store original parameters for unified retry mechanism (only on first call, not on retries)
+    if (!this._checkinRetryDepth || this._checkinRetryDepth === 0) {
+      this._originalParams.checkIn = {
+        seatPreference,
+        isGoingJourney,
+        isReturnJourney,
+        passenger,
+        mobile,  // Store actual value for retry
+        email    // Store actual value for retry
+      };
+      this.logger.info({
+        seatPreference,
+        isGoingJourney,
+        isReturnJourney,
+        hasPassenger: !!passenger,
+        hasMobile: !!mobile,
+        hasEmail: !!email,
+        storedAt: 'checkIn entry point'
+      }, '💾 Stored original checkIn parameters for retry chain');
+    }
+
     // Initialize retry flags once per checkIn call
     if (!this._checkinRetryDepth) {
       this._checkinRetryDepth = 0;
@@ -2350,15 +3090,29 @@ class IndigoAirline extends BaseAirline {
       this.logger.info('checkIn: isGoingJourney=true — processing going journey');
     }
 
-    this.logger.info('checkIn: waiting for SPA to render booking details');
-    await randomDelay(2000, 3500);
+    // Smart wait: Check if booking content already visible, else wait
+    const bookingContentReady = await page.evaluate(() => {
+      const content = Array.from(document.querySelectorAll('*')).some(el => {
+        const text = (el.innerText || '').toLowerCase();
+        return text.includes('boarding') || text.includes('flight') || text.includes('check');
+      });
+      return content;
+    }).catch(() => false);
+
+    if (!bookingContentReady) {
+      this.logger.info('checkIn: waiting for SPA to render booking details');
+      await randomDelay(1500, 2500); // Reduced from 2000-3500ms
+    } else {
+      this.logger.info('checkIn: booking content already visible, minimal wait');
+      await randomDelay(500, 800);
+    }
 
     // Scroll down to reveal booking details — use wheel events, not window.scrollBy
     this.logger.info('checkIn: performing human-like scroll and mouse warmup');
     await page.mouse.wheel({ deltaY: 350 });
-    await randomDelay(900, 1500);
+    await randomDelay(700, 1200); // Reduced from 900-1500ms
     await page.mouse.wheel({ deltaY: -120 });
-    await randomDelay(600, 1100);
+    await randomDelay(400, 800); // Reduced from 600-1100ms
 
     // Mouse warmup: use real viewport dimensions (page.viewport() returns null in real-browser)
     try {
@@ -2398,75 +3152,109 @@ class IndigoAirline extends BaseAirline {
     // If available, click it. If not available, just continue (don't error)
     if (!isGoingJourney) {
       this.logger.info('checkIn: page loaded — checking if return journey tab is available');
-      await randomDelay(1500, 2500);
+      await randomDelay(1000, 1500); // Reduced from 1500-2500ms
       const clickedReturn = await this._clickReturnJourney(page);
       if (clickedReturn) {
         this.logger.info('checkIn: return journey tab found and clicked successfully');
-        await randomDelay(2000, 3500);
+        await randomDelay(1200, 1800); // Reduced from 2000-3500ms
       } else {
         this.logger.warn('checkIn: return journey tab not available on this booking (one-way flight only) — continuing with return segment');
       }
     }
 
-    // ── STEP 0.5: STRICT VALIDATION of view.html page ────────────────────────────
-    // │ Purpose: Verify the view.html page loaded with content (not blank)
-    // │ Check: Is page on view.html? Does it have required elements?
-    // │ If blank: Retry to web-check-in.html form page
+    // ── STEP 0.5: VALIDATE page has required elements BEFORE clicking anything ──
+    // │ Purpose: Check if page has elements we need (segment state, buttons, passenger)
+    // │ If found ANY → Page is working fine, proceed
+    // │ If found NONE → Retry immediately WITHOUT clicking anything
     // └──────────────────────────────────────────────────────────────────────────
     const currentCheckInUrl = page.url();
     const isViewPage = currentCheckInUrl && currentCheckInUrl.includes('/checkin/view.html');
 
     if (isViewPage) {
-      this.logger.info({ url: currentCheckInUrl }, '📄 STEP 0.5: On view.html page — validating page content');
+      this.logger.info({ url: currentCheckInUrl }, '📄 STEP 0.5: On view.html page — checking for required elements');
 
-      // Strict check: Page must have content
-      const pageContent = await page.evaluate(() => {
-        const text = document.body.innerText || '';
-        const allElements = document.querySelectorAll('*');
+      // Check: Can we find STEP 1, 1.5, 2 elements?
+      const requiredElementsFound = await page.evaluate(() => {
+        // STEP 1: Check if segment state elements exist
+        const hasSegmentElements = !!(
+          document.querySelector('[class*="segment"]') ||
+          document.querySelector('[class*="flight-card"]') ||
+          document.querySelector('[class*="booking"]') ||
+          document.querySelector('[class*="checkin"]')
+        );
+
+        // STEP 1.5: Check if passenger selection exists
+        const hasPassengerSelection = !!(
+          document.querySelector('div.wc-passenger-selection') ||
+          document.querySelector('[class*="passenger"]') ||
+          document.querySelector('[class*="traveler"]')
+        );
+
+        // STEP 2: Check if View Boarding Pass or Check-in button exists
+        const hasRequiredButtons = !!(
+          Array.from(document.querySelectorAll('button, a, [role="button"]'))
+            .some(el => {
+              const text = el.innerText || el.textContent || '';
+              return text.includes('View Boarding Pass') ||
+                     text.includes('Check In') ||
+                     text.includes('Check-in') ||
+                     text.includes('Check in');
+            })
+        );
+
         return {
-          textLength: text.trim().length,
-          elementCount: allElements.length,
-          hasButtons: Array.from(document.querySelectorAll('button, a, [role="button"]')).length > 0,
-          hasCardContent: !!document.querySelector('[class*="flight"], [class*="booking"], [class*="card"]')
+          hasSegmentElements,
+          hasPassengerSelection,
+          hasRequiredButtons,
+          anyFound: hasSegmentElements || hasPassengerSelection || hasRequiredButtons
         };
-      }).catch(() => ({ textLength: 0, elementCount: 0, hasButtons: false, hasCardContent: false }));
+      }).catch(() => ({ hasSegmentElements: false, hasPassengerSelection: false, hasRequiredButtons: false, anyFound: false }));
 
-      this.logger.info({ pageContent }, '📄 STEP 0.5: Page content validation result');
+      this.logger.info({ requiredElementsFound }, '📄 STEP 0.5: Element validation result');
 
-      // If page is BLANK (no text, minimal elements, no buttons/cards)
-      if (pageContent.textLength < 100 || pageContent.elementCount < 10 || (!pageContent.hasButtons && !pageContent.hasCardContent)) {
+      // If NO required elements found → Retry immediately WITHOUT clicking
+      if (!requiredElementsFound.anyFound) {
         this.logger.error({
           url: currentCheckInUrl,
-          pageContent,
-          issue: 'blank page or missing content'
-        }, '❌ STEP 0.5: view.html page is BLANK or has no content — will retry to web-check-in.html form');
+          foundSegmentElements: requiredElementsFound.hasSegmentElements,
+          foundPassengerSelection: requiredElementsFound.hasPassengerSelection,
+          foundRequiredButtons: requiredElementsFound.hasRequiredButtons
+        }, '❌ STEP 0.5: No required elements found (segment, passenger, buttons) — retrying immediately');
 
-        // Retry: Navigate back to form
+        // Retry: Navigate back to form WITHOUT clicking anything
         this._checkinRetryCount = (this._checkinRetryCount || 0) + 1;
         if (this._lastPnr && this._checkinRetryCount <= 2) {
-          this.logger.warn({ attempt: this._checkinRetryCount, maxAttempts: 3 }, 'checkIn: BLANK PAGE DETECTED — retrying from web-check-in form');
+          this.logger.warn({ attempt: this._checkinRetryCount, maxAttempts: 3 }, 'checkIn: No required elements — retrying from web-check-in form');
 
           await page.goto('https://www.goindigo.in/web-check-in.html', {
             waitUntil: 'networkidle2', timeout: 60000,
-          }).catch(e => this.logger.warn({ err: e.message }, 'view.html blank page retry: navigation failed'));
+          }).catch(e => this.logger.warn({ err: e.message }, 'checkIn: retry navigation failed'));
+
+          // Strip URL parameters
+          const retryUrl = page.url();
+          if (retryUrl.includes('?')) {
+            const urlObj = new URL(retryUrl);
+            await page.goto(urlObj.origin + urlObj.pathname, { waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
+            await randomDelay(1500, 2500);
+          }
 
           await this.humanWarmup();
-          this.logger.info({ pnr: this._lastPnr, attempt: this._checkinRetryCount }, 'checkIn: re-entering booking details after blank page');
+          this.logger.info({ pnr: this._lastPnr, attempt: this._checkinRetryCount }, 'checkIn: re-entering booking details');
 
           try {
             await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
           } catch (e) {
-            this.logger.error({ err: e.message }, 'checkIn blank page retry: findBooking failed');
+            this.logger.error({ err: e.message }, 'checkIn retry: findBooking failed');
             throw e;
           }
 
-          return this.checkIn({ seatPreference, isGoingJourney, isReturnJourney });
+          return this.checkIn({ seatPreference, isGoingJourney, isReturnJourney, passenger, mobile, email });
         }
 
-        throw new Error('view.html page is blank or has no content after form submission — check-in failed');
+        throw new Error('checkin_error_failed_automation: view.html page missing required elements after retry attempts');
       }
 
-      this.logger.info({ pageContent }, '✅ STEP 0.5: view.html page has content — proceeding');
+      this.logger.info({ requiredElementsFound }, '✅ STEP 0.5: Required elements found — proceeding');
     }
 
     // ── STEP 1: Detect segment check-in state ────────────────────────────────
@@ -2757,7 +3545,22 @@ class IndigoAirline extends BaseAirline {
       // Capture error state before retrying
       await this._captureErrorScreenshot(this._currentRunId, `checkIn-vbp-not-found-attempt${this._checkinRetryCount}`).catch(() => {});
 
-      this.logger.warn({ attempt: this._checkinRetryCount, maxAttempts: 3 }, 'checkIn: RETRY — navigating back to check-in form');
+      // ┌─ RETRY MECHANISM: View Boarding Pass Button Not Found Retry ─────
+      // │ Attempt: N/3
+      // │ Parameters being retried: PNR, LastName, Mobile, Email, Passenger
+      // │ Action: Navigate to form → Re-enter PNR/LastName → Retry checkIn
+      // └────────────────────────────────────────────────────────────────
+      this.logger.warn({
+        attempt: this._checkinRetryCount,
+        maxAttempts: 3,
+        pnr: this._lastPnr,
+        lastNameStored: !!this._lastLastName,
+        mobileStored: !!mobile,
+        emailStored: !!email,
+        passengerStored: !!passenger,
+        currentUrl: page.url(),
+        reason: 'View Boarding Pass button not found'
+      }, `RETRY MECHANISM #2: View Boarding Pass Not Found (attempt ${this._checkinRetryCount}/3) — navigating back to form and re-entering`);
       try {
         await page.goto('https://www.goindigo.in/web-check-in.html', {
           waitUntil: 'networkidle2', timeout: 60000,
@@ -2766,6 +3569,30 @@ class IndigoAirline extends BaseAirline {
         this.logger.warn({ err: e.message }, 'checkIn retry: navigation failed');
         throw e;
       }
+
+      // ┌─ STRIP URL PARAMETERS added by IndiGo's SPA ──────────────────────────
+      // │ After page.goto() completes, IndiGo's JavaScript adds linkNav parameter
+      // │ This redirects to ads section instead of form page
+      // │ Solution: Use history.replaceState() to remove parameters
+      // └───────────────────────────────────────────────────────────────────────
+      const urlAfterGotoRetry = page.url();
+      if (urlAfterGotoRetry.includes('?')) {
+        const urlObj = new URL(urlAfterGotoRetry);
+        this.logger.warn({
+          urlBefore: 'https://www.goindigo.in/web-check-in.html',
+          urlAfter: urlAfterGotoRetry,
+          parameters: Array.from(urlObj.searchParams.keys()).join(', ')
+        }, 'checkIn retry: IndiGo added parameters after page.goto() — stripping them');
+
+        await page.evaluate(() => {
+          const cleanUrl = window.location.origin + window.location.pathname;
+          window.history.replaceState({}, document.title, cleanUrl);
+        });
+
+        await randomDelay(1000, 2000);
+        this.logger.info({ cleanUrl: page.url() }, 'checkIn retry: URL parameters stripped, page reloaded to clean state');
+      }
+
       await this.humanWarmup();
       this.logger.info({ pnr: this._lastPnr, attempt: this._checkinRetryCount }, 'checkIn: re-entering booking details');
       try {
@@ -2774,10 +3601,13 @@ class IndigoAirline extends BaseAirline {
         this.logger.error({ err: e.message }, 'checkIn retry: findBooking failed');
         throw e;
       }
-      return this.checkIn({ seatPreference, isGoingJourney, isReturnJourney });
+      // ┌─ PRESERVE ORIGINAL PARAMETERS during retry ────────────────────────
+      // │ Pass all original parameters so complete flow can retry with same input
+      // └─────────────────────────────────────────────────────────────────────
+      return this.checkIn({ seatPreference, isGoingJourney, isReturnJourney, passenger, mobile, email });
     }
 
-    const errorMsg = `checkIn: View Boarding Pass not found after ${this._checkinRetryCount} retries (max 3 attempts)`;
+    const errorMsg = `boarding_pass_button_not_available_failed_automation: View Boarding Pass button not found after ${this._checkinRetryCount} retries (max 3 attempts)`;
     // Capture final error state before throwing
     await this._captureErrorScreenshot(this._currentRunId, 'checkIn-vbp-final-fail').catch(() => {});
     this.logger.error({ retryCount: this._checkinRetryCount, maxAttempts: 3 }, errorMsg);
@@ -2785,6 +3615,13 @@ class IndigoAirline extends BaseAirline {
   }
 
   async downloadBoardingPass({ outputDir }) {
+    // Store original parameter for unified retry mechanism
+    this._originalParams.downloadBoardingPass = { outputDir };
+    this.logger.info({
+      outputDir,
+      storedAt: 'downloadBoardingPass entry point'
+    }, '💾 Stored original downloadBoardingPass parameters for retry chain');
+
     const page = this.page;
     const fs = require('fs');
     const path = require('path');
@@ -2810,11 +3647,23 @@ class IndigoAirline extends BaseAirline {
     }
 
     this.logger.info('downloadBoardingPass: waiting for boarding pass page to load');
-    await randomDelay(2000, 3000);
+
+    // Smart wait: Check if page is already loaded with print elements, else wait briefly
+    const printElementsReady = await page.evaluate(() => {
+      const hasIframe = !!document.querySelector('iframe');
+      const hasDownloadBtn = !!Array.from(document.querySelectorAll('button, a')).some(el =>
+        el.innerText.includes('Download') || el.innerText.includes('Print')
+      );
+      return hasIframe || hasDownloadBtn;
+    }).catch(() => false);
+
+    if (!printElementsReady) {
+      await randomDelay(1000, 1500); // Reduced from 2000-3000ms
+    }
 
     // Dismiss any add-on / upsell modals IndiGo injects after View Boarding Pass click
     await this._dismissAddonModals(page);
-    await randomDelay(500, 900);
+    await randomDelay(300, 500); // Reduced from 500-900ms
 
     const currentUrl = page.url();
     this.logger.info({ url: currentUrl }, 'downloadBoardingPass: current page URL');
@@ -2842,7 +3691,7 @@ class IndigoAirline extends BaseAirline {
           this.logger.info({ selector: sel }, 'downloadBoardingPass: clicking view.html navigation element');
           await el.click().catch(() => {});
           await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
-          await randomDelay(1500, 2500);
+          await randomDelay(800, 1200); // Reduced from 1500-2500ms
           navigated = true;
           break;
         }
@@ -2857,7 +3706,7 @@ class IndigoAirline extends BaseAirline {
           waitUntil: 'networkidle2',
           timeout: 30000,
         }).catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass: direct navigation to print.html failed'));
-        await randomDelay(2000, 3000);
+        await randomDelay(1000, 1500); // Reduced from 2000-3000ms
         this.logger.info({ url: page.url() }, 'downloadBoardingPass: URL after direct navigation');
       }
     }
@@ -2894,7 +3743,7 @@ class IndigoAirline extends BaseAirline {
       if (!cabCancelled) {
         this.logger.info('downloadBoardingPass: no cab-redirect banner (already dismissed or not present)');
       }
-      await randomDelay(500, 1000);
+      await randomDelay(200, 400);  // Reduced from 500-1000ms
 
       const urlAfterCabCheck = page.url();
       this.logger.info({ url: urlAfterCabCheck }, 'downloadBoardingPass: page URL after cab-redirect check');
@@ -2999,9 +3848,34 @@ class IndigoAirline extends BaseAirline {
             this.logger.warn({ attempt: this._downloadRetryCount, maxAttempts: 3 }, 'downloadBoardingPass: print.html validation failed — retrying from web-check-in form');
             try {
               await page.goto('https://www.goindigo.in/web-check-in.html', { waitUntil: 'networkidle2', timeout: 60000 });
+
+              // Strip URL parameters added by IndiGo's SPA
+              const printValidationRetryUrl = page.url();
+              if (printValidationRetryUrl.includes('?')) {
+                const urlObj = new URL(printValidationRetryUrl);
+                this.logger.warn({ parameters: Array.from(urlObj.searchParams.keys()).join(', ') }, 'downloadBoardingPass: stripping IndiGo parameters');
+                await page.evaluate(() => {
+                  window.history.replaceState({}, document.title, window.location.origin + window.location.pathname);
+                });
+                await randomDelay(1000, 2000);
+              }
+
               await this.humanWarmup();
               await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
-              await this.checkIn({});
+
+              // Use stored original checkIn parameters to ensure complete flow is retried with same input
+              const storedCheckInParams = this._originalParams.checkIn || {};
+              this.logger.info({
+                restoredParams: storedCheckInParams,
+                reason: 'downloadBoardingPass retry #1',
+                resetRetryDepth: 'YES - Fresh checkIn call from downloadBoardingPass'
+              }, '🔄 Restoring original checkIn parameters from storage & resetting retry counter');
+
+              // CRITICAL: Reset retry counter for fresh checkIn call from downloadBoardingPass context
+              // This gives checkIn a full 3 attempts even if the previous checkIn used some retries
+              this._checkinRetryDepth = 0;
+
+              await this.checkIn(storedCheckInParams);
               return this.downloadBoardingPass({ outputDir });
             } catch (e) {
               this.logger.error({ err: e.message }, 'downloadBoardingPass: retry from web-check-in failed');
@@ -3009,7 +3883,7 @@ class IndigoAirline extends BaseAirline {
             }
           }
 
-          throw new Error('downloadBoardingPass: print.html page missing download button after retries');
+          throw new Error('download_button_not_found_failed_automation: print.html page missing download button after retries');
         }
 
         this.logger.info({ url: currentPageUrl }, '✅ downloadBoardingPass: print.html page validation passed');
@@ -3048,14 +3922,14 @@ class IndigoAirline extends BaseAirline {
         this.logger.info({ dlAttempt, maxAttempts: MAX_DOWNLOAD_ATTEMPTS }, 'downloadBoardingPass: attempt start');
 
         // --- Human warmup — scroll for Akamai signals, then return to top so button is findable ---
-        const mouseMoves = 4 + (dlAttempt - 1) * 3;
+        const mouseMoves = 2 + (dlAttempt - 1) * 1;  // Reduced from 4 + (dlAttempt - 1) * 3
         const scrollDown = 220 + (dlAttempt - 1) * 80;
 
         await page.evaluate((amt) => window.scrollBy({ top: amt, behavior: 'smooth' }), scrollDown);
-        await randomDelay(600 + dlAttempt * 200, 1100 + dlAttempt * 300);
+        await randomDelay(300 + dlAttempt * 100, 600 + dlAttempt * 150);  // Reduced from 600+200, 1100+300
         // Scroll fully back — the button must be in its natural position before we look for it
         await page.evaluate((amt) => window.scrollBy({ top: -amt, behavior: 'smooth' }), scrollDown);
-        await randomDelay(600, 1000);
+        await randomDelay(400, 700);  // Reduced from 600-1000ms
 
         // Mouse warmup: keep movements in the upper-middle reading area only.
         // Never move into the action bar row or footer to avoid accidental hovers on other buttons.
@@ -3067,7 +3941,7 @@ class IndigoAirline extends BaseAirline {
               Math.floor(vp.height * 0.15 + Math.random() * vp.height * 0.35),
               { steps: 10 + Math.floor(Math.random() * 15) }
             );
-            await randomDelay(200, 500);
+            await randomDelay(100, 300);  // Reduced from 200-500ms
           }
         } catch (_) {}
 
@@ -3137,9 +4011,33 @@ class IndigoAirline extends BaseAirline {
             this.logger.warn({ attempt: this._downloadRetryCount }, 'downloadBoardingPass: retrying from check-in form');
             await page.goto('https://www.goindigo.in/web-check-in.html', { waitUntil: 'networkidle2', timeout: 60000 })
               .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass retry: navigation warning'));
+
+            // Strip URL parameters added by IndiGo's SPA
+            const dlRetryUrl = page.url();
+            if (dlRetryUrl.includes('?')) {
+              const urlObj = new URL(dlRetryUrl);
+              this.logger.warn({ parameters: Array.from(urlObj.searchParams.keys()).join(', ') }, 'downloadBoardingPass retry: stripping IndiGo parameters');
+              await page.evaluate(() => {
+                window.history.replaceState({}, document.title, window.location.origin + window.location.pathname);
+              });
+              await randomDelay(1000, 2000);
+            }
+
             await this.humanWarmup();
             await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
-            await this.checkIn({});
+
+            // Use stored original checkIn parameters to ensure complete flow is retried with same input
+            const storedCheckInParams = this._originalParams.checkIn || {};
+            this.logger.info({
+              restoredParams: storedCheckInParams,
+              reason: 'downloadBoardingPass retry #2 (button not found)',
+              resetRetryDepth: 'YES - Fresh checkIn call from downloadBoardingPass'
+            }, '🔄 Restoring original checkIn parameters from storage & resetting retry counter');
+
+            // CRITICAL: Reset retry counter for fresh checkIn call from downloadBoardingPass context
+            this._checkinRetryDepth = 0;
+
+            await this.checkIn(storedCheckInParams);
             return this.downloadBoardingPass({ outputDir });
           }
 
@@ -3369,9 +4267,33 @@ class IndigoAirline extends BaseAirline {
           this.logger.warn({ attempt: this._downloadRetryCount, maxAttempts: 3 }, 'downloadBoardingPass: iframe not found — retrying from web-check-in form');
           try {
             await page.goto('https://www.goindigo.in/web-check-in.html', { waitUntil: 'networkidle2', timeout: 60000 });
+
+            // Strip URL parameters added by IndiGo's SPA
+            const iframeRetryUrl = page.url();
+            if (iframeRetryUrl.includes('?')) {
+              const urlObj = new URL(iframeRetryUrl);
+              this.logger.warn({ parameters: Array.from(urlObj.searchParams.keys()).join(', ') }, 'downloadBoardingPass iframe retry: stripping IndiGo parameters');
+              await page.evaluate(() => {
+                window.history.replaceState({}, document.title, window.location.origin + window.location.pathname);
+              });
+              await randomDelay(1000, 2000);
+            }
+
             await this.humanWarmup();
             await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
-            await this.checkIn({});
+
+            // Use stored original checkIn parameters to ensure complete flow is retried with same input
+            const storedCheckInParams = this._originalParams.checkIn || {};
+            this.logger.info({
+              restoredParams: storedCheckInParams,
+              reason: 'downloadBoardingPass retry #3 (iframe not found)',
+              resetRetryDepth: 'YES - Fresh checkIn call from downloadBoardingPass'
+            }, '🔄 Restoring original checkIn parameters from storage & resetting retry counter');
+
+            // CRITICAL: Reset retry counter for fresh checkIn call from downloadBoardingPass context
+            this._checkinRetryDepth = 0;
+
+            await this.checkIn(storedCheckInParams);
             return this.downloadBoardingPass({ outputDir });
           } catch (e) {
             this.logger.error({ err: e.message }, 'downloadBoardingPass: retry from web-check-in failed');
@@ -3379,7 +4301,7 @@ class IndigoAirline extends BaseAirline {
           }
         }
 
-        throw new Error('downloadBoardingPass: iframe not found after retries — boarding pass download failed');
+        throw new Error('download_button_not_found_failed_automation: iframe not found after retries — boarding pass download failed');
       }
 
       // --- Download via browser-context fetch (preserves session cookies, works headful) ---
