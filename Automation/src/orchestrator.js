@@ -11,8 +11,10 @@ const { retry } = require('./utils/retry');
 const logger = require('./utils/logger');
 const { createRunLogger } = logger;
 const { AlreadyCheckedInError } = require('./airlines/indigo');
+const ResourceMonitor = require('./utils/resource-monitor');
+const { cleanupOldLogs } = require('./utils/log-rotation');
+const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs } = require('./utils/startup-cleanup');
 const isAlreadyCheckedInError = err => err instanceof AlreadyCheckedInError || err?.name === 'AlreadyCheckedInError';
-const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs } = require('./utils/startup-cleanup');
 
 // 🔴 Detect invalid credential errors (non-retryable, tag immediately)
 const isInvalidCredentialsError = (err) => {
@@ -91,7 +93,7 @@ function logErrorTrace(runLog, errorType, stage, error, additionalContext = {}) 
 //   - ticketId: optional ticket ID for Zoho Desk tagging
 //   - _retryCount: internal counter for boarding pass availability retries
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, ticketId, _retryCount = 0 }) {
+async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, mobile, email, ticketId, _retryCount = 0 }) {
   const MAX_BP_RETRIES = 3;
   if (_retryCount > 0) {
     const runId = makeRunId(airline, pnr);
@@ -113,6 +115,18 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
   const { Module: AirlineClass, config } = loadAirline(airline);
   let browser;
   let preMadePage = null;
+
+  // Check resources before launching
+  const resourceMonitor = new ResourceMonitor(runLog);
+  const resourceCheck = resourceMonitor.checkResources();
+  if (!resourceCheck.safe) {
+    runLog.error({ issues: resourceCheck.issues }, 'Resource limits exceeded — attempting cleanup');
+    await resourceMonitor.aggressiveCleanup();
+    const recheckResults = resourceMonitor.checkResources();
+    if (!recheckResults.safe) {
+      throw new Error(`Resource exhaustion: ${recheckResults.issues.join(', ')}`);
+    }
+  }
 
   // Kill stale Chrome processes + clean lighthouse temp dirs before every launch.
   // Prevents zombie Chrome accumulation when running 100s of bookings in sequence.
@@ -151,9 +165,31 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
 
     stage = 'checkIn';
     logStepStart(runLog, 'checkIn', 2);
+
+    // ┌─ PARAMETER NORMALIZATION LOGIC ───────────────────────────────────
+    // │ Rule 1: isGoingJourney=true + isReturnJourney=true → Only GOING
+    // │ Rule 2: isGoingJourney=false + isReturnJourney=false → Only RETURN
+    // │ Otherwise: Use parameters as-is
+    // └───────────────────────────────────────────────────────────────────
+    let actualIsGoingJourney = isGoingJourney;
+    let actualIsReturnJourney = isReturnJourney;
+
+    if (isGoingJourney === true && isReturnJourney === true) {
+      // Both true = Only check GOING journey
+      actualIsGoingJourney = true;
+      actualIsReturnJourney = false;
+      runLog.info('Parameter normalization: both=true → checking GOING journey only');
+    } else if (isGoingJourney === false && isReturnJourney === false) {
+      // Both false = Only check RETURN journey
+      actualIsGoingJourney = false;
+      actualIsReturnJourney = true;
+      runLog.info('Parameter normalization: both=false → checking RETURN journey only');
+    }
+
     // Pass passenger parameter to checkIn method for potential passenger selection
-    await instance.checkIn({ seatPreference, isGoingJourney, isReturnJourney, passenger });
-    logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney, isReturnJourney, passengerSelected: !!passenger });
+    // Also pass mobile and email for check-in button flow (when seats not allocated)
+    await instance.checkIn({ seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passenger, mobile, email });
+    logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passengerSelected: !!passenger });
 
     if (stopAfter === 'checkIn') {
       runLog.info('stopAfter=checkIn — browser stays open for inspection. Press Ctrl+C to exit.');
@@ -262,10 +298,10 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
     await notifyFailure({ airline, pnr, error: err });
 
     if (ticketId) {
-      const errorInfo = tagsForError(err, { stage, isAfterRetry: true, airline });
+      const errorInfo = tagsForError(err, { stage, airline });
       try {
         await associateTag(ticketId, errorInfo.tags);
-        runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, 'Zoho Desk ticket tagged (after error in checkIn stage)');
+        runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, 'Zoho Desk ticket tagged (after error in general error handler)');
       } catch (tagErr) {
         runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, 'Zoho Desk tag association failed (non-fatal)');
       }
@@ -300,6 +336,11 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
           throw err;
         }
       });
+
+      // Clean up temp dirs and logs
+      cleanupChromeTempDirs(runLog);
+      await cleanupOldLogs(path.join(__dirname, '..', 'logs'), runLog).catch(() => {});
+
       runLog.info({ runId }, 'session ended');
     }
   }
