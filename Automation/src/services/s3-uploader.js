@@ -1,0 +1,141 @@
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// S3 UPLOADER SERVICE
+// Handles AWS S3 operations: upload boarding passes with AWS credentials
+// Downloads require AWS credentials (use download-from-s3.js or SDK)
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const fs = require('fs/promises');
+const path = require('path');
+const { globalS3Logger, createS3RunLogger } = require('../utils/s3-logger');
+
+class S3Uploader {
+  constructor(logger, runId) {
+    // Use dedicated S3 logger instead of generic logger
+    // If runId provided, create run-specific S3 logger; otherwise use global
+    this.logger = runId ? createS3RunLogger(runId) : globalS3Logger;
+    this.runId = runId;
+    this.genericLogger = logger; // Keep reference to generic logger for non-S3 logging
+
+    // Validate AWS credentials
+    if (!process.env.AWS_ACCESS_KEY_ID || !process.env.AWS_SECRET_ACCESS_KEY) {
+      this.logger.warn('AWS credentials not configured — S3 upload will be skipped');
+      this.enabled = false;
+      return;
+    }
+
+    this.enabled = true;
+    this.region = process.env.AWS_REGION || 'ap-south-1';
+    this.bucket = process.env.AWS_S3_BUCKET || 'boarding-passes';
+
+    this.s3Client = new S3Client({
+      region: this.region,
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+      },
+    });
+
+    this.logger.info({
+      region: this.region,
+      bucket: this.bucket,
+      enabled: this.enabled,
+    }, 's3-uploader: initialized');
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // UPLOAD BOARDING PASS TO S3
+  // Steps: Validate → Read file → Upload → Return S3 key
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  async uploadBoardingPass({ filePath, airline, pnr, passenger }) {
+    // ┌─ CHECK IF S3 IS ENABLED ─────────────────────────────────────
+    if (!this.enabled) {
+      this.logger.warn('S3 uploader is disabled (no AWS credentials)');
+      return null;
+    }
+
+    // ┌─ VALIDATE INPUT ─────────────────────────────────────────────
+    if (!filePath) {
+      throw new Error('s3-uploader: filePath is required');
+    }
+
+    try {
+      // ┌─ STEP 1: READ FILE FROM DISK ──────────────────────────────
+      const fileBuffer = await fs.readFile(filePath);
+      const fileName = path.basename(filePath);
+
+      // ┌─ STEP 2: CREATE S3 KEY (organized folder structure) ─────────
+      // Format: boarding-passes/AIRLINE/PNR/YYYY-MM-DD/FILENAME.pdf
+      const now = new Date();
+      const date = now.toISOString().slice(0, 10);
+      const safeAirline = (airline || 'unknown').replace(/[^a-zA-Z0-9-_]/g, '_');
+      const safePnr = (pnr || 'unknown').replace(/[^a-zA-Z0-9-_]/g, '_');
+      const s3Key = `boarding-passes/${safeAirline}/${safePnr}/${date}/${fileName}`;
+
+      this.logger.info({
+        bucket: this.bucket,
+        s3Key,
+        fileSize: fileBuffer.length,
+        airline,
+        pnr,
+        passenger,
+      }, 's3-uploader: uploading boarding pass to S3');
+
+      // ┌─ STEP 3: UPLOAD FILE TO S3 ────────────────────────────────
+      const command = new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: s3Key,
+        Body: fileBuffer,
+        ContentType: 'application/pdf',
+        Metadata: {
+          airline: airline || 'unknown',
+          pnr: pnr || 'unknown',
+          passenger: passenger || 'unknown',
+          uploadTime: new Date().toISOString(),
+        },
+      });
+
+      const response = await this.s3Client.send(command);
+
+      // ┌─ STEP 4: CONSTRUCT S3 KEY INFO ───────────────────────────────
+      const s3Url = `s3://${this.bucket}/${s3Key}`;
+      const consoleUrl = `https://s3.console.aws.amazon.com/s3/object/${this.bucket}?prefix=${encodeURIComponent(s3Key)}`;
+
+      this.logger.info({
+        s3Url,
+        s3Key,
+        consoleUrl,
+        etag: response.ETag,
+      }, '✓ s3-uploader: boarding pass uploaded successfully');
+
+      return {
+        success: true,
+        s3Url,
+        s3Key,
+        bucket: this.bucket,
+        region: this.region,
+      };
+    } catch (err) {
+      this.logger.error({
+        err: err.message,
+        filePath,
+        airline,
+        pnr,
+      }, '✗ s3-uploader: upload failed');
+      throw err;
+    }
+  }
+
+  async deleteLocalFile(filePath) {
+    try {
+      await fs.unlink(filePath);
+      this.logger.info({ filePath }, 's3-uploader: local file deleted after successful S3 upload');
+      return true;
+    } catch (err) {
+      this.logger.warn({ err: err.message, filePath }, 's3-uploader: failed to delete local file (non-fatal)');
+      return false;
+    }
+  }
+}
+
+module.exports = S3Uploader;
