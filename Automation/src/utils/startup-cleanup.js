@@ -105,4 +105,24 @@ function cleanupChromeTempDirs(logger) {
   }
 }
 
-module.exports = { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs };
+// Main cleanup orchestrator - runs all cleanup tasks
+async function preAutomationCleanup(logger) {
+  try {
+    cleanupStaleChromeProcesses(logger);
+    cleanupLighthouseTempDirs(logger);
+    cleanupChromeTempDirs(logger);
+  } catch (e) {
+    logger.warn({ err: e.message }, 'preAutomationCleanup: non-fatal cleanup error');
+  }
+}
+
+// Mid-automation cleanup (if needed during execution)
+async function midAutomationCleanup(logger) {
+  try {
+    cleanupChromeTempDirs(logger);
+  } catch (e) {
+    logger.warn({ err: e.message }, 'midAutomationCleanup: non-fatal cleanup error');
+  }
+}
+
+module.exports = { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs, preAutomationCleanup, midAutomationCleanup };
