@@ -4277,7 +4277,12 @@ class IndigoAirline extends BaseAirline {
     // Result: Always throw AlreadyCheckedInError to signal expected end-of-flow
     // ────────────────────────────────────────────────────────────────────────
     if (state.isClosed) {
-      this.logger.warn({ isReturnJourney, isGoingJourney }, 'checkIn: Web check-in is CLOSED — closing browser (no automatic segment switching)');
+      this.logger.warn({
+        isReturnJourney,
+        isGoingJourney,
+        passengerSelectionAttempted: !!passenger,
+        reason: 'Web check-in window is closed — passenger selection and boarding pass retrieval not available'
+      }, 'checkIn: Web check-in is CLOSED — closing browser (no automatic segment switching)');
       throw new AlreadyCheckedInError('Web check-in is closed — no boarding passes available');
     }
 
