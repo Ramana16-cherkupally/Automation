@@ -4,31 +4,31 @@ const airlinesConfig = require('./config/airlines.json');
 const { launchBrowser } = require('./core/browser-factory');
 const { launchRealBrowser } = require('./core/real-browser-factory');
 const { notifySuccess, notifyFailure } = require('./services/notifier');
-const { saveBoardingPass } = require('./services/pdf');
-const { associateTag } = require('./services/zoho-desk');
+const { associateTag, notifyCheckInSuccess } = require('./services/zoho-desk');
 const { tagsForError } = require('./services/error-tags');
 const { retry } = require('./utils/retry');
 const logger = require('./utils/logger');
 const { createRunLogger } = logger;
+const SQSProcessor = require('./services/sqs-processor');
 const { AlreadyCheckedInError } = require('./airlines/indigo');
 const ResourceMonitor = require('./utils/resource-monitor');
 const { cleanupOldLogs } = require('./utils/log-rotation');
-const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs } = require('./utils/startup-cleanup');
+const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs, preAutomationCleanup, midAutomationCleanup } = require('./utils/startup-cleanup');
 const isAlreadyCheckedInError = err => err instanceof AlreadyCheckedInError || err?.name === 'AlreadyCheckedInError';
 
-// 🔴 Detect invalid credential errors (non-retryable, tag immediately)
+//  Detect invalid credential errors (non-retryable, tag immediately)
 const isInvalidCredentialsError = (err) => {
   const msg = (err?.message || '').toLowerCase();
   return /error in fetching pnr|pnr.*not found|invalid.*pnr|pnr.*invalid|credentials.*rejected|credentials.*wrong|credentials.*invalid|form submission rejected|form error|invalid.*details|invalid.*booking|email.*not match|last name.*not match|details entered by you are incorrect|details.*incorrect|verify your booking|incorrect.*details|wrong.*pnr|wrong.*booking/.test(msg);
 };
 
-// 🟡 Detect boarding pass not available (retryable - wait for check-in window to open)
+//  Detect boarding pass not available (retryable - wait for check-in window to open)
 const isBoardingPassNotAvailableError = (err) => {
   const msg = (err?.message || '').toLowerCase();
   return /no boarding pass available|boarding pass not visible|seat not allocated|check-in.*closed|web check-in.*not.*open/.test(msg);
 };
 
-// 🔵 Detect passenger selection failure (retryable - immediate retry for passenger click issues)
+//  Detect passenger selection failure (retryable - immediate retry for passenger click issues)
 const isPassengerSelectionRetryError = (err) => {
   const msg = (err?.message || '').toLowerCase();
   return /retry_required|passenger selection failed|passenger click might have failed/.test(msg);
@@ -93,7 +93,7 @@ function logErrorTrace(runLog, errorType, stage, error, additionalContext = {}) 
 //   - ticketId: optional ticket ID for Zoho Desk tagging
 //   - _retryCount: internal counter for boarding pass availability retries
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, mobile, email, ticketId, _retryCount = 0 }) {
+async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, mobile, email, ticketId, _retryCount = 0, ...allArgs }) {
   const MAX_BP_RETRIES = 3;
   if (_retryCount > 0) {
     const runId = makeRunId(airline, pnr);
@@ -102,6 +102,51 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
   }
   const runId = makeRunId(airline, pnr);
   const runLog = createRunLogger(runId);
+
+  // 🧹 CRITICAL: PRE-AUTOMATION CLEANUP — Kill stale processes, clean temps, check resources
+  // This prevents file descriptor exhaustion and frame detach errors
+  await preAutomationCleanup(runLog);
+
+  // ┌─ DYNAMIC PASSENGER DATA COLLECTION ────────────────────────────────────
+  // │ Extract all mobile/email/name parameters for all passengers
+  // │ Supports:
+  // │   --passenger=NAME --mobile=xxx --email=yyy
+  // │   --passenger2=NAME --mobile2=xxx --email2=yyy
+  // │   --passenger3=NAME --mobile3=xxx --email3=yyy
+  // │   etc. (up to 10 passengers)
+  // │ Builds array: [
+  // │   { name: "John", mobile, email },
+  // │   { name: "Jane", mobile: mobile2, email: email2 },
+  // │   ...
+  // │ ]
+  // └────────────────────────────────────────────────────────────────────────
+  const passengersArray = [{
+    name: passenger || 'Passenger 1',  // Use provided name or default
+    mobile,
+    email
+  }];
+
+  // Extract all additional passenger data (passenger2, mobile2, email2, etc.)
+  for (let i = 2; i <= 10; i++) {  // Support up to 10 passengers
+    const passengerName = allArgs[`passenger${i}`];
+    const passengerMobile = allArgs[`mobile${i}`];
+    const passengerEmail = allArgs[`email${i}`];
+
+    // Add passenger if BOTH mobile and email are provided
+    if (passengerMobile && passengerEmail) {
+      passengersArray.push({
+        name: passengerName || `Passenger ${i}`,  // Use provided name or default
+        mobile: passengerMobile,
+        email: passengerEmail
+      });
+      runLog.info({
+        passengerNumber: i,
+        name: passengerName || `Passenger ${i}`,
+        mobile: passengerMobile,
+        email: passengerEmail
+      }, `Additional passenger ${i} data captured`);
+    }
+  }
 
   // Log workflow header
   runLog.info(`\n${'#'.repeat(60)}`);
@@ -145,12 +190,16 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
   runLog.info('browser launched');
 
   const instance = new AirlineClass({ browser, page: preMadePage, logger: runLog, config, runId });
-  const keepOpen = stopAfter === 'findBooking' || stopAfter === 'checkIn';
   try {
     stage = 'openSite';
     logStepStart(runLog, 'openSite', 0);
     await retry(() => instance.openSite(), { attempts: 3 });
     logStepEnd(runLog, 'openSite', 0);
+
+    if (stopAfter === 'openSite') {
+      runLog.info('stopAfter=openSite — workflow stopped after openSite stage');
+      return { ok: true };
+    }
 
     stage = 'findBooking';
     logStepStart(runLog, 'findBooking', 1);
@@ -158,13 +207,16 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
     logStepEnd(runLog, 'findBooking', 1, { pnr, lastName });
 
     if (stopAfter === 'findBooking') {
-      runLog.info('stopAfter=findBooking — browser stays open for inspection. Press Ctrl+C to exit.');
-      await new Promise(() => {});
+      runLog.info('stopAfter=findBooking — workflow stopped after findBooking stage');
       return { ok: true };
     }
 
     stage = 'checkIn';
     logStepStart(runLog, 'checkIn', 2);
+
+    // 🧹 MID-AUTOMATION RESOURCE CHECK — Before intensive check-in operations
+    // Prevents frame detach errors by catching resource exhaustion early
+    await midAutomationCleanup(runLog);
 
     // ┌─ PARAMETER NORMALIZATION LOGIC ───────────────────────────────────
     // │ Rule 1: isGoingJourney=true + isReturnJourney=true → Only GOING
@@ -187,49 +239,62 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
     }
 
     // Pass passenger parameter to checkIn method for potential passenger selection
-    // Also pass mobile and email for check-in button flow (when seats not allocated)
-    await instance.checkIn({ seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passenger, mobile, email });
-    logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passengerSelected: !!passenger });
+    // Also pass passengers array with mobile/email for all passengers (check-in button flow)
+    // CRITICAL: Must pass mobile & email for passenger 1, plus full passengersArray for passengers 2+
+    await instance.checkIn({ seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passenger, passengersArray, mobile, email });
+    logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passengerSelected: !!passenger, totalPassengers: passengersArray.length });
 
     if (stopAfter === 'checkIn') {
-      runLog.info('stopAfter=checkIn — browser stays open for inspection. Press Ctrl+C to exit.');
-      await new Promise(() => {});
+      runLog.info('stopAfter=checkIn — workflow stopped after checkIn stage');
       return { ok: true };
     }
 
     stage = 'downloadBoardingPass';
     logStepStart(runLog, 'downloadBoardingPass', 3);
     const outputDir = path.join(__dirname, '..', 'data', 'boarding-passes');
-    let tempFile = await instance.downloadBoardingPass({ outputDir });
+    const result = await instance.downloadBoardingPass({ outputDir });
 
-    // Use saveBoardingPass utility to save with proper descriptive name
-    try {
-      const pdfBuffer = await fs.readFile(tempFile);
-      const passFile = await saveBoardingPass({
-        buffer: pdfBuffer,
-        outputDir,
-        airline,
-        pnr,
-        passenger: lastName
-      });
+    // ┌─ S3 RESULT HANDLING ────────────────────────────────────────────
+    // downloadBoardingPass returns:
+    //   - String: local file path (S3 disabled or failed)
+    //   - Object: { s3Url, s3Key, bucket, region, ... }
+    const passFile = typeof result === 'string' ? result : result?.s3Url || result;
+    const s3Result = typeof result === 'object' ? result : null;
 
-      // Delete temporary file with timestamp name
-      await fs.unlink(tempFile).catch(() => {});
+    // ┌─ LOG BOARDING PASS DOWNLOAD COMPLETION ─────────────────────────
+    runLog.info({
+      localPath: passFile,
+      s3Key: s3Result?.s3Key || 'N/A',
+      bucket: s3Result?.bucket || 'N/A',
+    }, 'boarding pass download completed');
 
-      tempFile = passFile;
-      runLog.info({ passFile }, 'boarding pass saved with descriptive name via pdf service');
-    } catch (saveErr) {
-      runLog.warn({ err: saveErr.message, tempFile }, 'pdf service save failed (non-fatal) — keeping original file');
-    }
-    const passFile = tempFile;
-
-    logStepEnd(runLog, 'downloadBoardingPass', 3, { passFile });
+    logStepEnd(runLog, 'downloadBoardingPass', 3, {
+      localPath: passFile,
+      s3Backed: !!s3Result?.s3Key,
+      s3Key: s3Result?.s3Key || 'N/A',
+    });
     runLog.info(`\n${'*'.repeat(60)}`);
     runLog.info('✓ CHECK-IN COMPLETED SUCCESSFULLY');
     runLog.info(`${'*'.repeat(60)}\n`);
 
-    await notifySuccess({ airline, pnr, passFile });
-    return { ok: true, passFile };
+    await notifySuccess({ airline, pnr, passFile, s3Result });
+
+    // ┌─ NOTIFY ZOHO DESK OF SUCCESSFUL CHECK-IN ──────────────────────
+    if (ticketId) {
+      // 1. Add detailed message/comment to ticket
+      await notifyCheckInSuccess(ticketId, {
+        airline,
+        pnr,
+        s3Key: s3Result?.s3Key,
+        localPath: passFile,
+      });
+
+      // 2. Add success tag for easy filtering
+      await associateTag(ticketId, 'boarding-pass-downloaded');
+      runLog.info({ ticketId }, 'Tagged ticket: boarding-pass-downloaded');
+    }
+
+    return { ok: true, passFile, s3Result };
   } catch (err) {
     if (isAlreadyCheckedInError(err)) {
       runLog.warn({ reason: err.message }, 'run ended early: check-in already done or web check-in closed — closing browser');
@@ -315,34 +380,28 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
     runLog.error(`Error: ${err?.message || 'Unknown error'}`);
     runLog.error(`${'*'.repeat(60)}\n`);
 
-    if (keepOpen) {
-      runLog.warn('Error hit — browser stays open so you can see what happened. Press Ctrl+C to exit.');
-      await new Promise(() => {});
-    }
     return { ok: false, error: err };
   } finally {
-    if (!keepOpen) {
-      runLog.info('closing browser');
-      await instance.close().catch(err => {
-        if (err?.code === 'EPERM') runLog.warn({ err: err.message }, 'instance.close() EPERM (non-fatal)');
-        else throw err;
-      });
-      // Small delay lets Chrome release temp file handles on Windows before chrome-launcher destroyTmp runs
-      await new Promise(r => setTimeout(r, 400));
-      await browser.close().catch(err => {
-        if (err?.code === 'EPERM' || (err?.message && err.message.includes('EPERM'))) {
-          runLog.warn({ err: err.message }, 'browser.close() EPERM (non-fatal Windows cleanup)');
-        } else {
-          throw err;
-        }
-      });
+    runLog.info('closing browser');
+    await instance.close().catch(err => {
+      if (err?.code === 'EPERM') runLog.warn({ err: err.message }, 'instance.close() EPERM (non-fatal)');
+      else throw err;
+    });
+    // Small delay lets Chrome release temp file handles on Windows before chrome-launcher destroyTmp runs
+    await new Promise(r => setTimeout(r, 400));
+    await browser.close().catch(err => {
+      if (err?.code === 'EPERM' || (err?.message && err.message.includes('EPERM'))) {
+        runLog.warn({ err: err.message }, 'browser.close() EPERM (non-fatal Windows cleanup)');
+      } else {
+        throw err;
+      }
+    });
 
-      // Clean up temp dirs and logs
-      cleanupChromeTempDirs(runLog);
-      await cleanupOldLogs(path.join(__dirname, '..', 'logs'), runLog).catch(() => {});
+    // Clean up temp dirs and logs
+    cleanupChromeTempDirs(runLog);
+    await cleanupOldLogs(path.join(__dirname, '..', 'logs'), runLog).catch(() => {});
 
-      runLog.info({ runId }, 'session ended');
-    }
+    runLog.info({ runId }, 'session ended');
   }
 }
 
