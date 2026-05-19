@@ -4135,7 +4135,19 @@ class IndigoAirline extends BaseAirline {
     // ── STEP 1: Detect segment check-in state ────────────────────────────────
     let state = await this._detectSegmentState(page, 'checkIn-active-segment');
 
-    // ── STEP 1.5: Handle passenger selection if specified ─────────────────────
+    // ┌─────────────────────────────────────────────────────────────────────────┐
+    // │ STEP 1.5: PASSENGER SELECTION PRIORITY                                 │
+    // │                                                                          │
+    // │ Logic Order:                                                           │
+    // │ 1. If passenger PROVIDED → Try to find & click passenger              │
+    // │    - If FOUND → Early return (download boarding pass)                 │
+    // │    - If NOT FOUND → Check state conditions (ELSE PATH)                │
+    // │                                                                          │
+    // │ 2. If passenger NOT PROVIDED → Skip to View Boarding Pass button      │
+    // │    (No state checks before attempting View Boarding Pass)             │
+    // └─────────────────────────────────────────────────────────────────────────┘
+
+    // ── STEP 1.5a: Try passenger selection if passenger provided ──
     if (passenger) {
       this.logger.info({ passenger }, 'checkIn: passenger parameter provided — selecting passenger');
       try {
@@ -4216,14 +4228,20 @@ class IndigoAirline extends BaseAirline {
 
               if (!passengerFound) {
                 this.logger.warn({ passenger, triedSelectors: passengerSelectors.length }, 'checkIn: passenger name not found in expanded list — continuing');
+              } else {
+                // ── PASSENGER FOUND & CLICKED — EARLY RETURN PATH ──
+                this._selectedPassenger = passenger;
+
+                // RE-DETECT STATE after passenger selection since page content has changed
+                this.logger.info('checkIn: re-detecting state after passenger selection');
+                state = await this._detectSegmentState(page, 'checkIn-after-passenger-selection');
+                this.logger.info({ state }, 'checkIn: state re-detected after passenger selection');
+
+                // ✅ EARLY RETURN — Passenger found, page shows boarding pass
+                // Let downloadBoardingPass() handle the download
+                this.logger.info({ passenger: this._selectedPassenger }, 'checkIn: ✅ PASSENGER FOUND — early return for download');
+                return;
               }
-
-              this._selectedPassenger = passenger;
-
-              // RE-DETECT STATE after passenger selection since page content has changed
-              this.logger.info('checkIn: re-detecting state after passenger selection');
-              state = await this._detectSegmentState(page, 'checkIn-after-passenger-selection');
-              this.logger.info({ state }, 'checkIn: state re-detected after passenger selection');
 
               expanded = true;
               break;
@@ -4234,16 +4252,107 @@ class IndigoAirline extends BaseAirline {
         }
 
         if (!expanded) {
-          this.logger.warn({ passenger }, 'checkIn: passenger expansion button not found — continuing');
+          this.logger.warn({ passenger, status: 'NOT_FOUND' }, 'checkIn: ⚠️ PASSENGER BUTTON STATUS — expansion button not found — continuing without passenger selection');
+        } else {
+          this.logger.info({ passenger, status: 'FOUND_AND_CLICKED' }, 'checkIn: ✓ PASSENGER BUTTON STATUS — expansion and passenger name clicked successfully');
         }
       } catch (e) {
-        this.logger.warn({ err: e.message, passenger }, 'checkIn: passenger selection error (non-fatal)');
+        this.logger.warn({ err: e.message, passenger, status: 'ERROR' }, 'checkIn: ⚠️ PASSENGER BUTTON STATUS — passenger selection error (non-fatal)');
+      }
+    } else {
+      this.logger.info({ status: 'NOT_PROVIDED' }, 'checkIn: PASSENGER BUTTON STATUS — no passenger parameter provided, skipping passenger selection');
+    }
+
+    // ┌─────────────────────────────────────────────────────────────────────────┐
+    // │ PATH 1: PASSENGER PROVIDED BUT NOT FOUND — STATE-BASED ERROR HANDLING    │
+    // │                                                                          │
+    // │ When passenger button is NOT found:                                    │
+    // │ 1. Check if web check-in is CLOSED                                    │
+    // │    → Return: web_checkin_closed (Zoho tag)                            │
+    // │                                                                          │
+    // │ 2. Check if check-in ALREADY DONE                                    │
+    // │    → Return: already_checked_in (Zoho tag)                           │
+    // │                                                                          │
+    // │ 3. Check if NO BUTTONS FOUND (unable to proceed)                      │
+    // │    → Return: unable_to_proceed_checkin (Zoho tag)                    │
+    // │                                                                          │
+    // │ 4. If all checks PASS → Continue to View Boarding Pass flow          │
+    // └─────────────────────────────────────────────────────────────────────────┘
+
+    // ── Only apply this logic if PASSENGER WAS PROVIDED BUT NOT FOUND ──
+    const passengerProvidedButNotFound = passenger && !this._selectedPassenger;
+
+    if (passengerProvidedButNotFound) {
+      // PATH 1: Check state to determine exact reason for passenger button not found
+
+      if (state.isClosed) {
+        this.logger.error({
+          passenger,
+          status: 'NOT_FOUND',
+          reason: 'web_checkin_closed',
+          isReturnJourney,
+          isGoingJourney
+        }, 'checkIn: ❌ PATH 1 — PASSENGER NOT FOUND — Web check-in is CLOSED');
+        // ✓ Error message matches orchestrator regex: /check-in.*closed|web check-in.*not.*open/
+        throw new AlreadyCheckedInError('Web check-in is closed: Passenger button not found — check-in window closed');
+      }
+
+      if (state.isAlreadyDone) {
+        this.logger.error({
+          passenger,
+          status: 'NOT_FOUND',
+          reason: 'already_checked_in',
+          isReturnJourney,
+          isGoingJourney
+        }, 'checkIn: ❌ PATH 1 — PASSENGER NOT FOUND — Check-in is ALREADY DONE');
+        // ✓ Error message matches error-tags.js pattern for already_checked_in
+        throw new AlreadyCheckedInError('Already checked in: Passenger button not found — check-in already completed');
+      }
+
+      if (!state.hasCheckInButton && !state.hasViewBoardingPass) {
+        this.logger.error({
+          passenger,
+          status: 'NOT_FOUND',
+          reason: 'unable_to_proceed_checkin',
+          isReturnJourney,
+          isGoingJourney,
+          buttons: { hasCheckInButton: state.hasCheckInButton, hasViewBoardingPass: state.hasViewBoardingPass }
+        }, 'checkIn: ❌ PATH 1 — PASSENGER NOT FOUND — No buttons found (unable to proceed)');
+        // ✓ Error message matches error-tags.js pattern for unable_to_proceed_checkin
+        throw new Error('unable to proceed: Passenger button not found — no clickable buttons available (unable to proceed with check-in)');
+      }
+
+      // PATH 1: State checks passed, can continue to View Boarding Pass
+      this.logger.info({
+        passenger,
+        status: 'NOT_FOUND',
+        reason: 'state_checks_passed',
+        hasCheckInButton: state.hasCheckInButton,
+        hasViewBoardingPass: state.hasViewBoardingPass
+      }, 'checkIn: ⚠️ PATH 1 — PASSENGER NOT FOUND — but state checks passed, continuing to View Boarding Pass');
+    }
+
+    // ── PATH 2: PASSENGER NOT PROVIDED — Continue with existing logic ──
+    else if (!passenger) {
+      // Existing logic: Check if web check-in is closed (applies to no-passenger case)
+      if (state.isClosed) {
+        this.logger.warn({
+          isReturnJourney,
+          isGoingJourney,
+          passengerSelectionAttempted: false,
+          reason: 'Web check-in window is closed — no passenger provided'
+        }, 'checkIn: PATH 2 — Web check-in is CLOSED — closing browser (no automatic segment switching)');
+        throw new AlreadyCheckedInError('web_checkin_closed: No passenger provided — web check-in window is closed');
       }
     }
 
     if (!state.isClosed && !state.isAlreadyDone && !state.hasViewBoardingPass && !state.hasCheckInButton) {
       const snap = await this._capturePageSnapshot(page);
-      this.logger.warn({ snap }, 'checkIn: page state is all-false — logging page snapshot for diagnosis');
+      this.logger.error({
+        snap,
+        attemptedPassengerSelection: !!passenger,
+        buttons: { hasCheckInButton: state.hasCheckInButton, hasViewBoardingPass: state.hasViewBoardingPass, hasSegmentElements: state.hasSegmentElements }
+      }, 'checkIn: ❌ UNABLE TO PROCEED — No clickable buttons found after attempts');
 
       // "Error in fetching PNR details" means IndiGo can't find the booking — retrying with the same credentials won't help
       if (INDIGO_PNR_ERROR_RE.test(snap.text || '')) {
@@ -4276,14 +4385,17 @@ class IndigoAirline extends BaseAirline {
     //
     // Result: Always throw AlreadyCheckedInError to signal expected end-of-flow
     // ────────────────────────────────────────────────────────────────────────
-    if (state.isClosed) {
-      this.logger.warn({
-        isReturnJourney,
-        isGoingJourney,
-        passengerSelectionAttempted: !!passenger,
-        reason: 'Web check-in window is closed — passenger selection and boarding pass retrieval not available'
-      }, 'checkIn: Web check-in is CLOSED — closing browser (no automatic segment switching)');
-      throw new AlreadyCheckedInError('Web check-in is closed — no boarding passes available');
+    // ────────────────────────────────────────────────────────────────────────
+    // CRITICAL CHECK: NO BUTTONS FOUND (unable to click passenger/check-in/view boarding pass)
+    // This means automation cannot proceed — DON'T RETRY, close immediately
+    // ────────────────────────────────────────────────────────────────────────
+    if (!state.hasCheckInButton && !state.hasViewBoardingPass && !state.isAlreadyDone && !state.isClosed) {
+      this.logger.error({
+        passenger: !!passenger,
+        attemptedPassengerSelection: !!passenger,
+        state: { isClosed: state.isClosed, isAlreadyDone: state.isAlreadyDone, hasCheckInButton: state.hasCheckInButton, hasViewBoardingPass: state.hasViewBoardingPass }
+      }, 'checkIn: ❌ UNABLE TO PROCEED — No clickable buttons found (passenger, check-in, or view boarding pass). Automation cannot proceed — closing immediately WITHOUT RETRY.');
+      throw new Error('unable_to_proceed_checkin: Unable to select passenger or find check-in/boarding pass buttons — automation cannot proceed');
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -4328,14 +4440,8 @@ class IndigoAirline extends BaseAirline {
     // Special handling: Passenger selection case (button already clicked on previous attempt)
     // ────────────────────────────────────────────────────────────────────────
 
-    // CASE 3a: Passenger was already selected on previous attempt
-    // (Page may show download button directly instead of View Boarding Pass button)
-    if (this._selectedPassenger) {
-      this.logger.info({ passenger: this._selectedPassenger }, 'checkIn: passenger was selected — looking for Download button on boarding pass page');
-      // Skip View Boarding Pass click, let downloadBoardingPass handle the download
-      return;
-    }
-
+    // ── STEP 4: Try to click View Boarding Pass button ──
+    // (Only reached if passenger NOT provided or passenger NOT found)
     this.logger.info('checkIn: looking for View Boarding Pass / Check-in button on current segment');
     const clicked = await this._clickViewBoardingPass(page);
 

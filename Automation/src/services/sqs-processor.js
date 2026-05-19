@@ -5,7 +5,6 @@
 
 const SQSConsumer = require('./sqs-consumer');
 const logger = require('../utils/logger');
-const { getPassengersForPnr } = require('./db');
 
 class SQSProcessor {
   constructor(automationRunner) {
@@ -72,6 +71,44 @@ class SQSProcessor {
   async _processMessage(message, queueUrl, priority) {
     const messageId = message.MessageId;
 
+    // ┌─ FIX #4: CHECK RETRY LIMIT ──────────────────────────────────
+    // WHY: Messages that fail keep retrying forever (could retry 1000+ times)
+    //      - Queue fills with stuck messages
+    //      - Real messages can't be processed
+    //      - No way to identify which messages are permanently broken
+    // WHAT: After 5 retries, move message to DLQ (Dead Letter Queue)
+    // RESULT: Clean queue, stuck messages isolated for manual review
+    // ─────────────────────────────────────────────────────────────────
+    const MAX_RETRIES = 5;
+    const approximateReceiveCount = parseInt(message.Attributes?.ApproximateReceiveCount || 0);
+
+    if (approximateReceiveCount > MAX_RETRIES) {
+      this.logger.error({
+        messageId,
+        attempts: approximateReceiveCount,
+        maxRetries: MAX_RETRIES,
+        action: 'MOVING_TO_DLQ',
+      }, `❌ Message exceeded max retries (${approximateReceiveCount}/${MAX_RETRIES}) - moving to Dead Letter Queue`);
+
+      // Send to DLQ for manual review instead of deleting
+      // WHY: Preserves message so support team can investigate and manually retry
+      try {
+        await this.consumer.sendToDLQ(queueUrl, message, messageId);
+        this.logger.info({
+          messageId,
+          dlqUrl: queueUrl.replace(/(-high-priority|-low-priority)$/, '$1-dlq'),
+        }, '✓ Message successfully moved to DLQ - support team can review and retry manually');
+      } catch (dlqErr) {
+        this.logger.error({
+          messageId,
+          err: dlqErr.message,
+          action: 'MANUAL_INTERVENTION_NEEDED',
+        }, '❌ Failed to send message to DLQ - message will stay in queue, requires manual intervention');
+      }
+
+      return;
+    }
+
     try {
       this.logger.info({
         messageId,
@@ -137,35 +174,20 @@ class SQSProcessor {
         passengers,
       } = bookingData;
 
-      // ┌─ STEP 4: Query database for all passengers with this PNR
+      // ┌─ STEP 4: Use all passengers from SQS message ──────────────────────
+      // WHY: All passenger details must be sent in SQS message, not fetched
+      //      from database. This keeps automation service independent and fast.
+      // WHAT: Use passengers array from message directly (no DB query)
+      // RESULT: Cleaner, faster, message-driven architecture
+      // ─────────────────────────────────────────────────────────────────────
       this.logger.info({
         messageId,
         booking_id,
         pnr,
-      }, 'sqs-processor: [STEP 4] Querying database for all passengers with this PNR');
+        passengersCount: passengers.length,
+      }, 'sqs-processor: [STEP 4] ✓ Using all passengers from SQS message');
 
-      let allPassengersForPnr;
-      try {
-        allPassengersForPnr = await getPassengersForPnr(pnr, booking_id);
-
-        this.logger.info({
-          messageId,
-          pnr,
-          booking_id,
-          passengersFromMessage: passengers.length,
-          passengersFromDB: allPassengersForPnr.length,
-        }, `sqs-processor: [STEP 4] ✓ Retrieved ${allPassengersForPnr.length} passenger(s) from database`);
-
-      } catch (dbErr) {
-        this.logger.warn({
-          messageId,
-          pnr,
-          booking_id,
-          err: dbErr.message,
-        }, 'sqs-processor: [STEP 4] ⚠️ Database query failed, will process message passenger only');
-
-        allPassengersForPnr = passengers;
-      }
+      const allPassengersForPnr = passengers;
 
       // ┌─ STEP 5: Run automation with all passengers ──────────────
       this.logger.info({
@@ -183,8 +205,14 @@ class SQSProcessor {
       let totalFailed = 0;
 
       try {
-        // Run automation with all passengers (automation runner will decide FLOW A/B based on button found)
-        const result = await this.automationRunner({
+        // ┌─ FIX #1: AUTOMATION TIMEOUT ──────────────────────────────────
+        // WHY: If automation hangs (infinite loop, network stuck), message
+        //      processing hangs forever, queue backs up, system stops responding
+        // WHAT: Kill automation if it takes > 5 minutes (300 seconds)
+        // RESULT: Prevent queue backup, detect hung automations quickly
+        // ─────────────────────────────────────────────────────────────────
+        const AUTOMATION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+        const automationPromise = this.automationRunner({
           airline,
           pnr,
           lastName: passengers[0].last_name,
@@ -194,6 +222,31 @@ class SQSProcessor {
           ticketId: passengers[0].ticket_id,
           passengersArray: allPassengersForPnr,  // ⭐ Pass ALL passengers to automation
         });
+
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Automation timeout: exceeded 5 minutes')), AUTOMATION_TIMEOUT_MS)
+        );
+
+        // Race: whichever finishes first (automation OR timeout)
+        const result = await Promise.race([automationPromise, timeoutPromise]);
+
+        // ┌─ FIX #2: VALIDATE AUTOMATION RESULT ──────────────────────────
+        // WHY: If automation returns null/undefined or broken structure,
+        //      code crashes with TypeError, message processing halts
+        // WHAT: Check result is object and has required fields
+        // RESULT: Handle errors gracefully without system crash
+        // ─────────────────────────────────────────────────────────────────
+        if (!result || typeof result !== 'object') {
+          throw new Error('Invalid automation result: result is null or not an object');
+        }
+
+        if (typeof result.ok !== 'boolean') {
+          throw new Error('Invalid automation result: missing or invalid "ok" field');
+        }
+
+        if (result.ok && typeof result.totalSuccess !== 'number') {
+          throw new Error('Invalid automation result: missing or invalid "totalSuccess" field');
+        }
 
         // ┌─ Handle automation result ────────────────────────────
         if (result.ok) {

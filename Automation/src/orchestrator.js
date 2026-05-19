@@ -14,6 +14,8 @@ const { AlreadyCheckedInError } = require('./airlines/indigo');
 const ResourceMonitor = require('./utils/resource-monitor');
 const { cleanupOldLogs } = require('./utils/log-rotation');
 const { cleanupStaleChromeProcesses, cleanupLighthouseTempDirs, cleanupChromeTempDirs, preAutomationCleanup, midAutomationCleanup } = require('./utils/startup-cleanup');
+const { updateBoardingPassSuccess, updateBoardingPassPending } = require('./services/db');
+const { extractBoardingPassDetails } = require('./utils/pdf-extractor');
 const isAlreadyCheckedInError = err => err instanceof AlreadyCheckedInError || err?.name === 'AlreadyCheckedInError';
 
 //  Detect invalid credential errors (non-retryable, tag immediately)
@@ -279,6 +281,30 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
 
     await notifySuccess({ airline, pnr, passFile, s3Result });
 
+    // ┌─ EXTRACT GATE & BOARDING TIME FROM PDF ────────────────────────
+    let gate = null;
+    let boardingTime = null;
+    if (passFile) {
+      try {
+        const pdfDetails = await extractBoardingPassDetails(passFile);
+        gate = pdfDetails.gate;
+        boardingTime = pdfDetails.boardingTime;
+        runLog.info({ gate, boardingTime }, '✅ Extracted gate and boarding time from PDF');
+      } catch (pdfErr) {
+        runLog.warn({ err: pdfErr.message }, '⚠️ Failed to extract PDF details (non-fatal)');
+      }
+    }
+
+    // ┌─ UPDATE BOARDING PASS STATUS IN DATABASE ──────────────────────
+    if (ticketId && s3Result?.s3Url) {
+      try {
+        await updateBoardingPassSuccess(ticketId, s3Result, gate, boardingTime);
+        runLog.info({ ticketId, s3_url: s3Result.s3Url, gate, boardingTime }, '✅ Database updated: boarding_passes status = SUCCESS (with gate & boarding time)');
+      } catch (dbErr) {
+        runLog.warn({ ticketId, err: dbErr.message }, '⚠️ Failed to update boarding pass status (non-fatal)');
+      }
+    }
+
     // ┌─ NOTIFY ZOHO DESK OF SUCCESSFUL CHECK-IN ──────────────────────
     if (ticketId) {
       // 1. Add detailed message/comment to ticket
@@ -361,6 +387,16 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
     logErrorTrace(runLog, 'GENERAL_ERROR', stage, err, { pnr, airline, runId });
     await instance._saveFailureScreenshot(runId).catch(() => {});
     await notifyFailure({ airline, pnr, error: err });
+
+    // ┌─ UPDATE BOARDING PASS STATUS TO PENDING ────────────────────────
+    if (ticketId) {
+      try {
+        await updateBoardingPassPending(ticketId, err.message || 'Check-in failed');
+        runLog.info({ ticketId, reason: err.message }, '📌 Database updated: boarding_passes status = PENDING');
+      } catch (dbErr) {
+        runLog.warn({ ticketId, err: dbErr.message }, '⚠️ Failed to update boarding pass to pending (non-fatal)');
+      }
+    }
 
     if (ticketId) {
       const errorInfo = tagsForError(err, { stage, airline });

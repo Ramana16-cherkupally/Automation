@@ -65,6 +65,18 @@ const ERROR_CATEGORIES = {
     ]
   },
 
+  unable_to_proceed_checkin: {
+    tags: ['unable_to_proceed_checkin'],
+    reason: 'Unable to proceed with check-in - no clickable buttons found',
+    actionItems: [
+      'Passenger selection button not found',
+      'Check-in button not found',
+      'View Boarding Pass button not found',
+      'Web check-in may be closed or booking not eligible for online check-in',
+      'Try manual check-in on airline website'
+    ]
+  },
+
   // Network/timeout errors - retryable, tag after retry fails
   network_error: {
     tags: ['network_error'],
@@ -144,6 +156,15 @@ function tagsForError(err, { stage, airline } = {}) {
   // Priority 2.5: Seat allocation error (check-in button found but boarding pass not visible)
   if (/check.?in button.*found|checkin.*button.*found|seat.*not.*allocated|seat.*not.*available/.test(msg)) {
     const category = ERROR_CATEGORIES['seat_not_allocated'];
+    return {
+      ...category,
+      tags: category.tags.map(t => t + airlineSuffix)
+    };
+  }
+
+  // Priority 2.6: Unable to proceed with check-in (no buttons found after attempts)
+  if (/unable to proceed|no.*button.*found|passenger.*button.*not.*found|check.?in.*button.*not.*found|view boarding pass.*button.*not.*found/.test(msg)) {
+    const category = ERROR_CATEGORIES['unable_to_proceed_checkin'];
     return {
       ...category,
       tags: category.tags.map(t => t + airlineSuffix)

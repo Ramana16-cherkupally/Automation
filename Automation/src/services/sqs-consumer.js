@@ -159,6 +159,50 @@ class SQSConsumer {
   }
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // SEND MESSAGE TO DEAD LETTER QUEUE
+  // Called when message fails after max retries
+  // WHY: Preserve message for manual review instead of losing it
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  async sendToDLQ(queueUrl, message, messageId) {
+    if (!this.enabled) return;
+
+    try {
+      // DLQ queue URL is the main queue URL + "-dlq" suffix
+      // Example: https://sqs.ap-south-2.amazonaws.com/.../uniglobe-dev-high-priority
+      //       → https://sqs.ap-south-2.amazonaws.com/.../uniglobe-dev-high-priority-dlq
+      const dlqUrl = queueUrl.replace(/(-high-priority|-low-priority)$/, '$1-dlq');
+
+      const { SendMessageCommand } = require('@aws-sdk/client-sqs');
+      const command = new SendMessageCommand({
+        QueueUrl: dlqUrl,
+        MessageBody: message.Body,
+        MessageAttributes: message.MessageAttributes,
+        MessageDeduplicationId: messageId,
+        MessageGroupId: 'dead-letter-queue',
+      });
+
+      await this.sqs.send(command);
+
+      this.logger.info({
+        messageId,
+        sourceQueue: queueUrl.split('/').pop(),
+        dlqQueue: dlqUrl.split('/').pop(),
+      }, '✓ sqs-consumer: message sent to Dead Letter Queue (DLQ) for manual review');
+
+      // After sending to DLQ, delete from main queue so it doesn't retry
+      await this.deleteMessage(queueUrl, message.ReceiptHandle, messageId);
+
+    } catch (err) {
+      this.logger.error({
+        err: err.message,
+        messageId,
+        dlqUrl: queueUrl.replace(/(-high-priority|-low-priority)$/, '$1-dlq'),
+      }, '✗ sqs-consumer: failed to send message to DLQ (will stay in queue for manual handling)');
+      throw err;
+    }
+  }
+
+  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   // VALIDATE MESSAGE HAS REQUIRED FIELDS
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   validateMessage(data) {
@@ -172,6 +216,21 @@ class SQSConsumer {
     if (!Array.isArray(data.passengers) || data.passengers.length === 0) {
       throw new Error('Passengers array is empty or invalid');
     }
+
+    // ┌─ FIX #3: VALIDATE PASSENGER FIELDS ──────────────────────────────
+    // WHY: Bad passenger data (missing email, phone, etc.) causes automation to fail
+    // WHAT: Each passenger MUST have: first_name, last_name, email, phone, ticket_id
+    // RESULT: Early error detection before automation wastes time
+    // ─────────────────────────────────────────────────────────────────────
+    const validatePassenger = (p, index) => {
+      const required = ['first_name', 'last_name', 'email', 'phone', 'ticket_id'];
+      const missing = required.filter(f => !p[f]);
+      if (missing.length > 0) {
+        throw new Error(`Passenger[${index}] missing fields: ${missing.join(', ')}`);
+      }
+    };
+
+    data.passengers.forEach((p, idx) => validatePassenger(p, idx));
 
     return true;
   }
