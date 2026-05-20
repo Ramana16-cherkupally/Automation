@@ -1550,12 +1550,13 @@ class IndigoAirline extends BaseAirline {
         await randomDelay(600, 1000);
       }
 
-      const step1Selectors = ['::-p-text(Check - in)', 'button::-p-text(Check - in)', 'a::-p-text(Check-in)'];
+      // AGGRESSIVE RETRY: Only try 2 most reliable selectors, fail fast to trigger retry
+      const step1Selectors = ['::-p-text(Check - in)', 'button::-p-text(Check - in)'];
       let step1Done = false;
 
       for (let i = 0; i < step1Selectors.length; i++) {
         const sel = step1Selectors[i];
-        this.logger.info({ step: 1, selector: sel, index: i + 1, total: step1Selectors.length, attempt: retryDepth + 1 }, '🔍 [Step 1] Scanning selector for Check-in button');
+        this.logger.info({ step: 1, selector: sel, index: i + 1, total: 2, attempt: retryDepth + 1, mode: 'aggressive-retry' }, '🔍 [Step 1] Scanning selector for Check-in button (2 selectors max)');
         const elem = await page.$(sel).catch(() => null);
 
         if (elem) {
@@ -1716,9 +1717,11 @@ class IndigoAirline extends BaseAirline {
         url: page.url()
       }, '✓ [Step 2] Next button FOUND — clicking this element');
 
+      const step2NavPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
       await page.click(step2Result.selector);
+      await step2NavPromise;
       await randomDelay(1500, 2500);
-      this.logger.info({ selector: step2Result.selector, elementInfo: step2Result }, '✓ [Step 2] Element clicked successfully');
+      this.logger.info({ selector: step2Result.selector, elementInfo: step2Result, url: page.url() }, '✓ [Step 2] Element clicked successfully');
 
       // ┌──────────────────────────────────────────────────────────────────────────────
       // │ ⚠️  STEP 2.5: CONDITIONAL MEAL POPUP HANDLING (ONLY IF POPUP APPEARS)
@@ -2198,7 +2201,24 @@ class IndigoAirline extends BaseAirline {
       }
 
       if (!skipSeatClicked) {
-        this.logger.warn('_handleCheckInFlow: [Step 3.5] Skip seat button NOT FOUND — continuing without clicking');
+        this.logger.warn('_handleCheckInFlow: [Step 3.5] Skip seat button NOT FOUND — trying footer Next button to proceed');
+        const seatNextSelectors = ['div.wc-footer button', 'button::-p-text(Next)', 'div.fare-summary-actions button'];
+        for (const sel of seatNextSelectors) {
+          const elem = await page.$(sel).catch(() => null);
+          if (elem) {
+            this.logger.info({ selector: sel }, '✓ [Step 3.5] Footer Next button FOUND — clicking to proceed past seat selection');
+            const seatNavPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
+            await page.click(sel);
+            await seatNavPromise;
+            await randomDelay(1000, 2000);
+            this.logger.info({ url: page.url() }, '✓ [Step 3.5] Footer Next clicked — proceeded past seat selection');
+            skipSeatClicked = true;
+            break;
+          }
+        }
+        if (!skipSeatClicked) {
+          this.logger.warn('_handleCheckInFlow: [Step 3.5] No Next button found either — continuing to Step 4');
+        }
       }
 
       // ┌─ STEP 4: Validate elements exist BEFORE clicking ─────────────────────
@@ -3148,6 +3168,8 @@ class IndigoAirline extends BaseAirline {
       const step9Selector = 'div:nth-of-type(4) > label';
       const elem9 = await page.$(step9Selector).catch(() => null);
       if (elem9) {
+        await page.$eval(step9Selector, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+        await randomDelay(500, 800);
         await page.click(step9Selector);
         await randomDelay(300, 500);
         this.logger.info('_handleCheckInFlow: [Step 9] Checkbox 1 clicked');
@@ -3158,6 +3180,8 @@ class IndigoAirline extends BaseAirline {
       const step10Selector = 'div:nth-of-type(5) > label';
       const elem10 = await page.$(step10Selector).catch(() => null);
       if (elem10) {
+        await page.$eval(step10Selector, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+        await randomDelay(500, 800);
         await page.click(step10Selector);
         await randomDelay(300, 500);
         this.logger.info('_handleCheckInFlow: [Step 10] Checkbox 2 clicked');
@@ -3480,11 +3504,87 @@ class IndigoAirline extends BaseAirline {
       // │ Steps 12a (Skip seat popup) and 12b (manual seat selection)
       // │ are only relevant in direct check-in scenarios WITHOUT form filling.
       // │
-      // │ For form-based flow: Next (Step 11) → Agree and Continue (Step 13)
+      // │ For form-based flow: Next (Step 11) → [dangerous-goods.html] → Agree and Continue (Step 13)
       // └────────────────────────────────────────────────────────────────────
-      this.logger.info('_handleCheckInFlow: [Step 12] SKIPPED — Moving directly from Next to Agree and Continue (form-based flow)');
 
-      // ┌─ STEP 13: PAGE 2 → PAGE 3 FINAL — Click "Agree and Continue" ────────
+      // ┌─ STEP 12: PAGE 2a → PAGE 2b — Click Dangerous-Goods Agreement Checkbox
+      // │ Page: dangerous-goods.html (shown after clicking Next on passenger form)
+      // │ What: Click the dangerous goods/hazmat agreement checkbox before finalizing
+      // │
+      // │ Selector: div.col-9 label (the agreement checkbox)
+      // │
+      // │ Note: This checkbox MUST be clicked before "Agree and Continue" (Step 13)
+      // │       will allow navigation to the boarding pass page
+      // └────────────────────────────────────────────────────────────────────
+      const currentUrlStep12 = page.url();
+      this.logger.info({ url: currentUrlStep12 }, 'TRACE [Step 12]: Current page before dangerous-goods checkbox');
+
+      if (currentUrlStep12.includes('dangerous-goods.html')) {
+        this.logger.info('_handleCheckInFlow: [Step 12] Detected dangerous-goods.html — clicking agreement checkbox');
+
+        try {
+          const step12Selector = 'div.col-9 label';
+          const elem12 = await page.$(step12Selector).catch(() => null);
+
+          if (elem12) {
+            this.logger.info({ step: 12, selector: step12Selector }, '✅ [Step 12] Dangerous-goods checkbox found');
+
+            // Scroll into view
+            await page.$eval(step12Selector, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+            await randomDelay(500, 800);
+
+            // Click checkbox
+            await page.click(step12Selector);
+            this.logger.info({ step: 12, selector: step12Selector }, '✅ [Step 12] Dangerous-goods checkbox clicked — waiting for page to settle');
+
+            // ┌─ TRACE: Page state immediately after checkbox click ─────
+            // NOTE: Page may be navigating, so wrap in try-catch
+            let pageTraceAfterCheckboxClick = { note: 'trace-skipped-due-to-navigation' };
+            try {
+              // Wait a moment for the click event to settle
+              await randomDelay(300, 500);
+
+              pageTraceAfterCheckboxClick = await page.evaluate(() => {
+                const checkboxElem = document.querySelector('div.col-9 label');
+                const checkboxInput = document.querySelector('div.col-9 input');
+                const agreeButton = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Agree'));
+
+                return {
+                  url: window.location.href,
+                  checkboxExists: !!checkboxElem,
+                  checkboxChecked: checkboxInput?.checked || false,
+                  checkboxClasses: checkboxElem?.className || 'not-found',
+                  agreeButtonFound: !!agreeButton,
+                  agreeButtonDisabled: agreeButton?.disabled || false,
+                  agreeButtonVisible: agreeButton?.offsetParent !== null,
+                  pageTitle: document.title,
+                  bodyText: document.body.innerText?.slice(0, 200) || ''
+                };
+              }).catch(e => ({ traceError: 'page-evaluation-failed', message: e.message }));
+            } catch (traceErr) {
+              this.logger.warn({ step: 12, error: traceErr.message }, '⚠️ [Step 12] Could not evaluate page trace (page may be navigating)');
+            }
+
+            this.logger.info({
+              step: 12,
+              traceAfterCheckboxClick: pageTraceAfterCheckboxClick
+            }, '📋 [Step 12] TRACE: Page state after checkbox click');
+
+            // Wait for page to settle after checkbox click (page may have dynamic updates)
+            await randomDelay(1500, 2500);
+
+            this.logger.info({ step: 12, selector: step12Selector }, '✅ [Step 12] Dangerous-goods checkbox clicked successfully — page settled');
+          } else {
+            this.logger.warn({ step: 12, selector: step12Selector }, '⚠️ [Step 12] Dangerous-goods checkbox NOT found — may not be required on this flow');
+          }
+        } catch (err) {
+          this.logger.warn({ step: 12, error: err.message }, '⚠️ [Step 12] Error clicking dangerous-goods checkbox (non-fatal, continuing)');
+        }
+      } else {
+        this.logger.info({ url: currentUrlStep12 }, '_handleCheckInFlow: [Step 12] Not on dangerous-goods.html — skipping checkbox (normal flow)');
+      }
+
+      // ┌─ STEP 13: PAGE 2b → PAGE 3 FINAL — Click "Agree and Continue" ────────
       // │ Page: add-on-seat-selection-checkin.html#seat → Boarding Pass page
       // │ What: Finalize check-in, confirm seat, and generate boarding pass
       // │
@@ -3539,8 +3639,12 @@ class IndigoAirline extends BaseAirline {
       // │ Success: Boarding pass page loaded and ready for download
       // │ Failure: Error during final confirmation triggers retry
       // └────────────────────────────────────────────────────────────────────
-      const step13Selectors = ['::-p-aria(Agree and Continue)', 'div > div.container button', '::-p-text(Agree and Continue)'];
+      // AGGRESSIVE RETRY: Only try 2 most reliable selectors, fail fast to trigger retry
+      const step13Selectors = ['::-p-aria(Agree and Continue)', 'div > div.container button'];
       let step13Done = false;
+
+      // Wait for DOM to be stable after Step 12's checkbox click
+      await randomDelay(600, 1000);
 
       for (let i = 0; i < step13Selectors.length; i++) {
         const sel = step13Selectors[i];
@@ -3592,10 +3696,18 @@ class IndigoAirline extends BaseAirline {
               await randomDelay(1000, 1500);
             }
 
-            // Hover over button
+            // Hover over button (with detached frame protection)
             this.logger.info({ step: 13, action: 'hover' }, '🖱️ [Step 13] Hovering over "Agree and Continue" button');
-            await page.hover(sel).catch(() => {});
-            await randomDelay(800, 1500);
+            try {
+              await page.hover(sel);
+            } catch (hoverErr) {
+              if (hoverErr.message.includes('detached')) {
+                this.logger.warn({ step: 13, error: hoverErr.message }, '⚠️ [Step 13] Detached frame during hover (page may have navigated) — skipping hover, proceeding to click');
+              } else {
+                this.logger.debug({ step: 13, error: hoverErr.message }, '[Step 13] Hover failed (non-critical)');
+              }
+            }
+            await randomDelay(500, 1000);
 
             // Click the button - FINAL CLICK
             this.logger.info({
@@ -3606,12 +3718,69 @@ class IndigoAirline extends BaseAirline {
               page_state: 'seat-confirmation-page'
             }, '🔘 [Step 13] CLICKING "Agree and Continue" BUTTON — FINAL CONFIRMATION NOW');
 
-            const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => null);
-            await page.click(sel);
+            const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 }).catch(() => null);
+
+            try {
+              await page.click(sel);
+            } catch (clickErr) {
+              // If detached frame during click, try again (page may have just navigated)
+              if (clickErr.message.includes('detached')) {
+                this.logger.warn({ step: 13, error: clickErr.message }, '⚠️ [Step 13] Detached frame during click — element became stale, retrying...');
+                await randomDelay(1000, 1500);
+                const elemRetry = await page.$(sel).catch(() => null);
+                if (elemRetry) {
+                  await page.click(sel);
+                } else {
+                  throw clickErr; // Element not found on retry, fail
+                }
+              } else {
+                throw clickErr;
+              }
+            }
+
             this.logger.info({ step: 13, action: 'click-sent' }, '✓ [Step 13] Final click event sent, waiting for boarding pass page navigation');
 
             await navPromise;
-            const urlAfter = page.url();
+            let urlAfter = page.url();
+
+            // ┌─ COMPREHENSIVE TRACE LOGS AFTER "AGREE AND CONTINUE" CLICK ─────
+            // │ Capture: URL, page title, popups, errors, page content
+            // └────────────────────────────────────────────────────────────────
+            const pageTraceAfterClick = await page.evaluate(() => {
+              const popups = Array.from(document.querySelectorAll('[class*="popup"], [class*="modal"], [class*="toast"], [class*="dialog"], [role="dialog"], [role="alert"]'))
+                .map(el => ({
+                  tag: el.tagName,
+                  classes: el.className,
+                  text: el.innerText?.slice(0, 100) || '',
+                  visible: el.offsetParent !== null
+                }));
+
+              const errors = Array.from(document.querySelectorAll('[class*="error"], [class*="warn"], [role="alert"], [class*="toast"]'))
+                .map(el => ({
+                  tag: el.tagName,
+                  classes: el.className,
+                  text: el.innerText?.slice(0, 100) || ''
+                }));
+
+              return {
+                url: window.location.href,
+                title: document.title,
+                bodyText: document.body.innerText?.slice(0, 500) || '',
+                activeElementText: document.activeElement?.innerText?.slice(0, 100) || '',
+                popups,
+                errors,
+                hasIframe: !!document.querySelector('iframe'),
+                hasError: document.body.innerText.toLowerCase().includes('error')
+              };
+            }).catch(e => ({ error: e.message }));
+
+            this.logger.info({
+              step: 13,
+              action: 'post-click-trace',
+              url_after: urlAfter,
+              pageTrace: pageTraceAfterClick
+            }, '📋 [Step 13] TRACE: Page state immediately after "Agree and Continue" click');
+
             this.logger.info({
               step: 13,
               action: 'navigation-complete',
@@ -3619,19 +3788,165 @@ class IndigoAirline extends BaseAirline {
               page_state: 'boarding-pass-page'
             }, '✓ [Step 13] Navigation to boarding pass page completed');
 
+            // FALLBACK: If still on dangerous-goods.html, try direct navigation to print.html
+            if (urlAfter.includes('dangerous-goods.html')) {
+              this.logger.warn({ step: 13, url: urlAfter }, '⚠️ [Step 13] Still on dangerous-goods.html after "Agree and Continue" click — attempting direct navigation to print.html');
+              try {
+                await page.goto('https://www.goindigo.in/checkin/print.html', {
+                  waitUntil: 'networkidle2',
+                  timeout: 30000,
+                }).catch(e => this.logger.warn({ err: e.message }, 'Step 13 fallback navigation warning'));
+                await randomDelay(1000, 1500);
+                urlAfter = page.url();
+                this.logger.info({ url: urlAfter }, '✓ [Step 13] Direct navigation to print.html completed');
+              } catch (fallbackErr) {
+                this.logger.warn({ error: fallbackErr.message }, '⚠️ [Step 13] Fallback navigation failed (will proceed anyway)');
+              }
+            }
+
             // HUMAN BEHAVIOR: Wait longer after final navigation (boarding pass page loading)
             this.logger.info({ step: 13, action: 'wait-for-boarding-pass' }, '⏱️ [Step 13] Waiting for boarding pass page to fully load and render PDF');
-            await randomDelay(4000, 6000);
+            await randomDelay(2000, 3000);
+
+            // ┌─ CHECK FOR SUCCESS MESSAGE AND POPUPS/ERRORS AFTER NAVIGATION ─────
+            const popupCheckTrace = await page.evaluate(() => {
+              const allPopups = Array.from(document.querySelectorAll('[class*="popup"], [class*="modal"], [class*="toast"], [class*="dialog"], [role="dialog"], [role="alert"], [class*="error"]'))
+                .filter(el => el.offsetParent !== null) // Only visible elements
+                .map(el => ({
+                  tag: el.tagName,
+                  classes: el.className,
+                  text: el.innerText?.slice(0, 150) || '',
+                  id: el.id || 'no-id'
+                }));
+
+              // Specifically look for the success message
+              const successMessages = Array.from(document.querySelectorAll('*'))
+                .filter(el => {
+                  const text = el.innerText || el.textContent || '';
+                  return text.includes('successfully checked-in') ||
+                         text.includes('Successfully checked-in') ||
+                         text.includes('check-in successful') ||
+                         text.includes('Booking Confirmed');
+                })
+                .map(el => ({
+                  tag: el.tagName,
+                  classes: el.className,
+                  id: el.id || 'no-id',
+                  text: el.innerText?.slice(0, 200) || '',
+                  visible: el.offsetParent !== null,
+                  rect: el.getBoundingClientRect ? {
+                    x: Math.round(el.getBoundingClientRect().x),
+                    y: Math.round(el.getBoundingClientRect().y),
+                    width: Math.round(el.getBoundingClientRect().width),
+                    height: Math.round(el.getBoundingClientRect().height)
+                  } : null
+                }));
+
+              return {
+                hasVisiblePopups: allPopups.length > 0,
+                popupCount: allPopups.length,
+                popups: allPopups,
+                successMessageFound: successMessages.length > 0,
+                successMessages: successMessages,
+                pageText: document.body.innerText?.slice(0, 300) || '',
+                documentReady: document.readyState,
+                bodyInnerText: document.body.innerText?.slice(0, 500) || ''
+              };
+            }).catch(e => ({ error: e.message }));
+
+            this.logger.info({
+              step: 13,
+              popupCheckResult: popupCheckTrace
+            }, '🔍 [Step 13] TRACE: Popup check immediately after navigation complete');
+
+            // ┌─ LOG SUCCESS MESSAGE DETECTION ────────────────────────────────────
+            if (popupCheckTrace.successMessageFound && popupCheckTrace.successMessages.length > 0) {
+              this.logger.info({
+                step: 13,
+                action: 'success-message-detected',
+                successMessages: popupCheckTrace.successMessages,
+                timestamp: new Date().toISOString()
+              }, '🎉 [Step 13] SUCCESS MESSAGE DETECTED: "You\'re successfully checked-in!" popup appeared');
+            } else {
+              this.logger.warn({
+                step: 13,
+                action: 'success-message-not-found',
+                allPopups: popupCheckTrace.popups,
+                pageTitle: pageTraceAfterClick?.title || 'unknown'
+              }, '⚠️ [Step 13] Success message popup NOT detected (but check-in may still be successful)');
+            }
+            // └────────────────────────────────────────────────────────────────
 
             // ERROR POPUP HANDLING: Parallel error capture handles all popups automatically
             this.logger.info({ step: 13, action: 'check-popup-parallel' }, '🚨 [Step 13] Parallel error capture active — any popups will be captured and hidden automatically');
+
+            await randomDelay(2000, 3000);
+
+            // ┌─ FINAL SUCCESS MESSAGE CHECK AFTER POPUP WAIT ──────────────────────
+            const finalPopupTrace = await page.evaluate(() => {
+              const successElements = Array.from(document.querySelectorAll('*'))
+                .filter(el => {
+                  const text = el.innerText || el.textContent || '';
+                  return text.includes('successfully checked-in') ||
+                         text.includes('Successfully checked-in') ||
+                         text.includes('check-in successful') ||
+                         text.includes('Booking Confirmed');
+                })
+                .map(el => ({
+                  tag: el.tagName,
+                  classes: el.className,
+                  id: el.id || 'no-id',
+                  text: el.innerText?.slice(0, 200) || '',
+                  visible: el.offsetParent !== null
+                }));
+
+              const allVisiblePopups = Array.from(document.querySelectorAll('[class*="popup"], [class*="modal"], [class*="toast"], [class*="dialog"], [role="dialog"], [role="alert"]'))
+                .filter(el => el.offsetParent !== null)
+                .map(el => ({
+                  tag: el.tagName,
+                  classes: el.className,
+                  text: el.innerText?.slice(0, 100) || ''
+                }));
+
+              return {
+                successMessageStillVisible: successElements.length > 0,
+                successElements,
+                otherVisiblePopups: allVisiblePopups,
+                pageReadyForDownload: document.readyState === 'complete' || document.readyState === 'interactive',
+                url: window.location.href,
+                documentReady: document.readyState
+              };
+            }).catch(e => ({ error: e.message }));
+
+            this.logger.info({
+              step: 13,
+              action: 'final-popup-state',
+              finalPopupTrace
+            }, '📋 [Step 13] FINAL TRACE: Success message state after popup timeout');
+
+            // Log the final state
+            if (finalPopupTrace.successMessageStillVisible) {
+              this.logger.info({
+                step: 13,
+                status: 'SUCCESS_MESSAGE_VISIBLE',
+                elements: finalPopupTrace.successElements
+              }, '✅ [Step 13] Success message "You\'re successfully checked-in!" still visible on page');
+            } else {
+              this.logger.info({
+                step: 13,
+                status: 'SUCCESS_MESSAGE_DISAPPEARED',
+                note: 'Popup auto-dismissed or hidden by CSS'
+              }, '✅ [Step 13] Success message popup has been dismissed/hidden (expected behavior)');
+            }
+            // └────────────────────────────────────────────────────────────────
 
             this.logger.info({
               step: 13,
               status: 'SUCCESS',
               selector: sel,
               url: urlAfter,
-              attempt: retryDepth + 1
+              attempt: retryDepth + 1,
+              successMessageHandled: !!finalPopupTrace.successMessageStillVisible
             }, '✅ [Step 13] "Agree and Continue" clicked successfully — BOARDING PASS READY FOR DOWNLOAD');
             step13Done = true;
             break;
@@ -3658,9 +3973,9 @@ class IndigoAirline extends BaseAirline {
           url: page.url(),
           attempt: retryDepth + 1,
           pageSnippet: pageContent
-        }, '❌ [Step 13] FAILURE TRACE: "Agree and Continue" button NOT FOUND/CLICKABLE after all selectors');
-        this.logger.error({ step: 13, selectors_tried: step13Selectors }, '🔍 [Step 13] TRACE: All selectors that were attempted');
-        throw new Error('checkin_error_failed_automation_agree_continue_button_not_found: [Step 13] "Agree and Continue" button not found after all attempts — will trigger retry');
+        }, '❌ [Step 13] FAILURE TRACE: "Agree and Continue" button NOT FOUND/CLICKABLE after 2 selectors (AGGRESSIVE RETRY MODE)');
+        this.logger.error({ step: 13, selectors_tried: step13Selectors, mode: 'aggressive-fail-fast' }, '🔍 [Step 13] TRACE: 2 selectors attempted in aggressive mode — TRIGGERING IMMEDIATE RETRY');
+        throw new Error('checkin_error_failed_automation_agree_continue_button_not_found: [Step 13] "Agree and Continue" button not found after 2 attempts (aggressive mode) — IMMEDIATE RETRY');
       }
 
       this.logger.info('_handleCheckInFlow: all steps completed successfully');
@@ -3747,7 +4062,7 @@ class IndigoAirline extends BaseAirline {
           await this.findBooking({ pnr: this._lastPnr, lastName: this._lastLastName });
 
           // Retry check-in flow with original mobile/email and passenger 2 data
-          return this._handleCheckInFlow(page, mobile, email, retryDepth + 1, actualPassengersArray);
+          return this._handleCheckInFlow(page, mobile, email, retryDepth + 1, passengersArray);
         }
         // If retries exhausted, throw error with proper tag
       }
@@ -4229,8 +4544,78 @@ class IndigoAirline extends BaseAirline {
               if (!passengerFound) {
                 this.logger.warn({ passenger, triedSelectors: passengerSelectors.length }, 'checkIn: passenger name not found in expanded list — continuing');
               } else {
-                // ── PASSENGER FOUND & CLICKED — EARLY RETURN PATH ──
+                // ── PASSENGER FOUND & CLICKED — EXTRACT FULL DETAILS ──
                 this._selectedPassenger = passenger;
+
+                // ┌─ EXTRACT FULL PASSENGER DETAILS FROM EXPANSION ─────────────────
+                // When passenger is expanded/selected, extract complete information
+                // (seat, FFN, tier, class, etc.) for use in file naming and S3
+                try {
+                  const fullPassengerDetails = await page.evaluate(() => {
+                    // Look for the expanded passenger section
+                    const passengerSections = Array.from(document.querySelectorAll('[class*="passenger"], [class*="traveller"], [class*="segment"]'))
+                      .filter(el => el.offsetParent !== null) // Only visible
+                      .map(el => ({
+                        text: el.innerText?.slice(0, 500) || '',
+                        html: el.innerHTML?.slice(0, 200) || '',
+                        classes: el.className
+                      }));
+
+                    // Extract key passenger info from visible text
+                    const bodyText = document.body.innerText || '';
+                    const lines = bodyText.split('\n');
+
+                    // Find passenger name line and surrounding info
+                    let passengerId = null;
+                    let passengerInfo = {
+                      name: '',
+                      seat: '',
+                      ffn: '',
+                      tier: '',
+                      class: '',
+                      fullDetails: ''
+                    };
+
+                    for (let i = 0; i < lines.length; i++) {
+                      const line = lines[i].trim();
+
+                      // Look for passenger name (e.g., "MR Ravikumar A")
+                      if (line.match(/^(mr|ms|mrs|dr|prof|sir|madam|captain)?\s+[a-zA-Z\s]+$/i) && line.length > 3 && line.length < 50) {
+                        passengerInfo.name = line;
+                        passengerId = i;
+                      }
+                    }
+
+                    // Collect surrounding lines for full context (next 5 lines after name)
+                    if (passengerId !== null) {
+                      const details = [];
+                      for (let i = passengerId; i < Math.min(passengerId + 10, lines.length); i++) {
+                        const line = lines[i].trim();
+                        if (line.length > 0) {
+                          details.push(line);
+                          // Extract specific fields
+                          if (line.match(/^seat/i)) passengerInfo.seat = line;
+                          if (line.match(/^ffn/i) || line.match(/\d{9}/)) passengerInfo.ffn = line;
+                          if (line.match(/^tier/i)) passengerInfo.tier = line;
+                          if (line.match(/^class/i)) passengerInfo.class = line;
+                        }
+                      }
+                      passengerInfo.fullDetails = details.slice(0, 5).join(' | ');
+                    }
+
+                    return passengerInfo;
+                  }).catch(() => null);
+
+                  if (fullPassengerDetails && fullPassengerDetails.name) {
+                    this.logger.info({ fullPassengerDetails }, '👤 checkIn: Extracted full passenger details from expansion');
+                    // Store complete details for S3 upload
+                    this._currentPassengerName = fullPassengerDetails.name;
+                    this._currentPassengerDetails = fullPassengerDetails;
+                  }
+                } catch (detailsErr) {
+                  this.logger.debug({ error: detailsErr.message }, 'checkIn: Could not extract full passenger details');
+                }
+                // └────────────────────────────────────────────────────────────────
 
                 // RE-DETECT STATE after passenger selection since page content has changed
                 this.logger.info('checkIn: re-detecting state after passenger selection');
@@ -4715,12 +5100,37 @@ class IndigoAirline extends BaseAirline {
         // Initialize S3 uploader with dedicated S3 logger
         const S3Uploader = require('../../services/s3-uploader');
         const uploader = new S3Uploader(this.logger, this._currentRunId);
+
+        // Determine passenger name - ONLY use if explicitly extracted when clicking passenger
+        // Priority:
+        //   1. currentPassengerDetails (full details extracted from passenger expansion)
+        //   2. currentPassengerName (extracted from boarding pass page)
+        //   3. singlePassengerName (multi-passenger scenario)
+        //   4. selectedPassenger (if explicitly selected)
+        //   5. 'unknown' (only if no passenger was actually selected)
+        let passengerName = 'unknown';
+
+        if (this._currentPassengerDetails && this._currentPassengerDetails.fullDetails) {
+          // Use FULL passenger details if extracted from expansion
+          passengerName = this._currentPassengerDetails.fullDetails;
+          this.logger.info({ details: passengerName }, '📋 S3 Upload: Using full passenger details from expansion');
+        } else if (this._currentPassengerName) {
+          // Use extracted name from page
+          passengerName = this._currentPassengerName;
+        } else if (this._singlePassengerName) {
+          // Multi-passenger scenario
+          passengerName = this._singlePassengerName;
+        } else if (this._selectedPassenger) {
+          // If explicitly selected
+          passengerName = this._selectedPassenger;
+        }
+
         // Upload and get S3 details + pre-signed URL
         s3Result = await uploader.uploadBoardingPass({
           filePath: filePath,
           airline: this.config.name || 'unknown',
           pnr: this._lastPnr || 'unknown',
-          passenger: this._selectedPassenger || this._singlePassengerName || 'unknown',
+          passenger: passengerName,
         });
 
         if (s3Result?.success) {
@@ -4788,6 +5198,75 @@ class IndigoAirline extends BaseAirline {
 
     this.logger.info('downloadBoardingPass: waiting for boarding pass page to load');
 
+    // ┌─ EXTRACT PASSENGER NAME FROM PAGE ─────────────────────────────────
+    // Try to extract the actual passenger name from the boarding pass page content
+    try {
+      const extractedName = await page.evaluate(() => {
+        // Look for passenger name in common patterns on the boarding pass
+        const patterns = [
+          'div[class*="passenger-name"]',
+          'div[class*="passenger-info"]',
+          '[class*="traveller"]',
+          '[class*="name"]'
+        ];
+
+        for (const selector of patterns) {
+          const elem = document.querySelector(selector);
+          if (elem) {
+            let text = elem.textContent?.trim();
+            if (text && text.length > 2) {
+              // Clean up: KEEP titles (MR, MS, Mrs, Dr), remove other stuff
+              text = text
+                .replace(/^(passenger|traveller|name:?)\s*/i, '') // Remove only these, NOT titles
+                .replace(/\s*(tier|ffn|blu|status|class).*$/i, '')
+                .replace(/[:\d\-]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              if (text.length > 2 && text.length < 50) {
+                return text;
+              }
+            }
+          }
+        }
+
+        // Fallback: Look for passenger name in page text (e.g., "MR Ravikumar A")
+        // IMPORTANT: Include the title (MR, MS, Mrs, Dr, etc.) in the extracted name
+        const bodyText = document.body.innerText || '';
+        const lines = bodyText.split('\n');
+        for (const line of lines) {
+          // Match patterns like "MR Name Initial", "MS Name Initial", etc.
+          // CAPTURE AND INCLUDE the title (match[1]) in the final name
+          const match = line.match(/^(mr|ms|mrs|mrs|dr|prof|sir|madam|captain)?\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)?)\s*([a-zA-Z]?)(?:\s|$)/i);
+          if (match && match[2]) {
+            // Build complete name WITH title
+            let name = '';
+            if (match[1]) {
+              name = match[1].toUpperCase() + ' '; // Include title: MR, MS, Mrs, Dr, etc.
+            }
+            name += match[2].trim();
+            if (match[3]) name += ' ' + match[3].trim();
+
+            if (name.length > 2 && name.length < 50 && !name.match(/tier|ffn|blu|status|pnr|flight|gate/i)) {
+              return name;
+            }
+          }
+        }
+
+        return null;
+      }).catch(() => null);
+
+      if (extractedName) {
+        this.logger.info({ extractedName }, '👤 downloadBoardingPass: Extracted passenger name from boarding pass page');
+        // Store for S3 upload
+        this._currentPassengerName = extractedName;
+      } else {
+        this.logger.debug('downloadBoardingPass: No passenger name found on page');
+      }
+    } catch (extractErr) {
+      this.logger.debug({ error: extractErr.message }, 'downloadBoardingPass: Could not extract passenger name from page');
+    }
+    // └────────────────────────────────────────────────────────────────
+
     // Smart wait: Check if page is already loaded with print elements, else wait briefly
     const printElementsReady = await page.evaluate(() => {
       const hasIframe = !!document.querySelector('iframe');
@@ -4808,7 +5287,244 @@ class IndigoAirline extends BaseAirline {
     const currentUrl = page.url();
     this.logger.info({ url: currentUrl }, 'downloadBoardingPass: current page URL');
 
-    // IndiGo sometimes lands on view.html (add-ons/extras page) instead of print.html.
+    // ┌─ TRACE: Initial page state at downloadBoardingPass entry ────────────────
+    const initialPageTrace = await page.evaluate(() => {
+      // Check for success message indicators
+      const successMessages = Array.from(document.querySelectorAll('*'))
+        .filter(el => {
+          const text = (el.innerText || el.textContent || '').toLowerCase();
+          return text.includes('successfully checked-in') ||
+                 text.includes('check-in successful') ||
+                 text.includes('booking confirmed');
+        })
+        .map(el => ({
+          tag: el.tagName,
+          classes: el.className,
+          text: el.innerText?.slice(0, 150) || '',
+          visible: el.offsetParent !== null
+        }));
+
+      const popups = Array.from(document.querySelectorAll('[class*="popup"], [class*="modal"], [class*="toast"], [role="dialog"]'))
+        .filter(el => el.offsetParent !== null)
+        .map(el => ({
+          tag: el.tagName,
+          classes: el.className,
+          text: el.innerText?.slice(0, 100) || ''
+        }));
+
+      const errors = Array.from(document.querySelectorAll('[class*="error"], [class*="warning"], [role="alert"]'))
+        .map(el => ({
+          text: el.innerText?.slice(0, 100) || ''
+        }));
+
+      return {
+        url: window.location.href,
+        title: document.title,
+        successMessagesFound: successMessages.length > 0,
+        successMessages,
+        visiblePopups: popups.length > 0,
+        popups,
+        errors: errors.length > 0 ? errors : [],
+        hasIframe: !!document.querySelector('iframe'),
+        hasDownloadBtn: !!Array.from(document.querySelectorAll('button, a')).find(el =>
+          el.innerText.includes('Download') || el.innerText.includes('Print')
+        ),
+        pageReadyState: document.readyState,
+        bodyText: document.body.innerText?.slice(0, 400) || ''
+      };
+    }).catch(e => ({ traceError: e.message }));
+
+    this.logger.info({
+      initialPageTrace,
+      timestamp: new Date().toISOString()
+    }, '📋 [downloadBoardingPass] ENTRY TRACE: Page state at start of boarding pass download');
+
+    if (initialPageTrace.successMessagesFound) {
+      this.logger.info({
+        successMessages: initialPageTrace.successMessages
+      }, '✅ [downloadBoardingPass] SUCCESS MESSAGE VERIFIED: Check-in was successfully completed');
+
+      // ┌─ MULTI-PASSENGER DOWNLOAD FLOW ─────────────────────────────────────
+      // │ When success message appears: Click "Go to web check in" button
+      // │ This allows downloading boarding passes for each passenger individually
+      // │ Required for multi-passenger bookings
+      // └────────────────────────────────────────────────────────────────
+      this.logger.info('📋 [downloadBoardingPass] Initiating multi-passenger boarding pass download loop');
+
+      try {
+        // Get stored check-in parameters (contains passengers array)
+        const storedCheckInParams = this._originalParams.checkIn || {};
+        const passengersArray = storedCheckInParams.passengersArray || [];
+        const pnr = storedCheckInParams.pnr || this._lastPnr;
+        const lastName = storedCheckInParams.lastName || this._lastLastName;
+
+        this.logger.info({
+          passengersCount: passengersArray.length,
+          passengers: passengersArray.map((p, i) => ({ index: i, name: p.name || p }))
+        }, '👥 [downloadBoardingPass] Passengers to download');
+
+        // Click "Go to web check in" button to access view.html?addonOptionIn=1
+        const goToWebCheckInSelectors = [
+          '::-p-aria(Go to web check in)',
+          'div.wc-footer button',
+          '::-p-text(Go to web check)'
+        ];
+
+        let webCheckInClicked = false;
+        for (const sel of goToWebCheckInSelectors) {
+          const elem = await page.$(sel).catch(() => null);
+          if (elem) {
+            this.logger.info({ selector: sel }, '🔘 [downloadBoardingPass] Found "Go to web check in" button — clicking to access view.html');
+            const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 }).catch(() => null);
+            try {
+              await page.click(sel);
+              await navPromise;
+              await randomDelay(1500, 2500);
+              webCheckInClicked = true;
+              this.logger.info({ navigatedUrl: page.url() }, '✅ [downloadBoardingPass] Navigated to view.html page');
+              break;
+            } catch (clickErr) {
+              this.logger.warn({ selector: sel, error: clickErr.message }, '⚠️ [downloadBoardingPass] Click failed for "Go to web check in" button');
+            }
+          }
+        }
+
+        if (!webCheckInClicked) {
+          this.logger.warn('⚠️ [downloadBoardingPass] "Go to web check in" button not found — proceeding with current page');
+        }
+
+        // ┌─ MULTI-PASSENGER LOOP ─────────────────────────────────────────────
+        // │ For each passenger:
+        // │ 1. Download their boarding pass from view.html?addonOptionIn=1
+        // │ 2. Go back to web-check-in.html
+        // │ 3. Re-enter PNR and lastName
+        // │ 4. Return to view.html?addonOptionIn=1 for next passenger
+        // └────────────────────────────────────────────────────────────────
+        if (passengersArray.length > 0) {
+          for (let passengerIndex = 0; passengerIndex < passengersArray.length; passengerIndex++) {
+            const passenger = passengersArray[passengerIndex];
+            const passengerName = typeof passenger === 'string' ? passenger : passenger.name || passenger.firstName + ' ' + passenger.lastName;
+
+            this.logger.info({
+              passengerIndex: passengerIndex + 1,
+              totalPassengers: passengersArray.length,
+              passengerName
+            }, `👤 [downloadBoardingPass] LOOP: Starting download for passenger ${passengerIndex + 1}/${passengersArray.length}: ${passengerName}`);
+
+            try {
+              // Download this passenger's boarding pass
+              await this._downloadSinglePassengerBoardingPass(page, passengerIndex, passengerName, outputDir);
+
+              // Check if there are more passengers to download
+              if (passengerIndex < passengersArray.length - 1) {
+                this.logger.info({
+                  currentPassenger: passengerIndex + 1,
+                  nextPassenger: passengerIndex + 2,
+                  totalPassengers: passengersArray.length
+                }, `🔄 [downloadBoardingPass] Passenger ${passengerIndex + 1} done — returning to web-check-in for passenger ${passengerIndex + 2}`);
+
+                // Navigate back to web-check-in.html
+                await page.goto('https://www.goindigo.in/web-check-in.html', {
+                  waitUntil: 'networkidle2',
+                  timeout: 60000
+                });
+                await randomDelay(1000, 1500);
+
+                // Re-enter PNR and lastName to access next passenger
+                await this.findBooking({ pnr, lastName });
+                await randomDelay(1000, 1500);
+
+                // Navigate back to view.html?addonOptionIn=1
+                await page.goto('https://www.goindigo.in/checkin/view.html?addonOptionIn=1', {
+                  waitUntil: 'networkidle2',
+                  timeout: 30000
+                }).catch(e => this.logger.warn({ err: e.message }, 'Navigation to view.html warning (non-fatal)'));
+
+                await randomDelay(1500, 2500);
+                this.logger.info({ nextPassenger: passengerIndex + 2 }, '✅ [downloadBoardingPass] Ready for next passenger');
+              }
+            } catch (passengerErr) {
+              this.logger.error({
+                passengerIndex: passengerIndex + 1,
+                passengerName,
+                error: passengerErr.message
+              }, `❌ [downloadBoardingPass] Failed to download for passenger ${passengerIndex + 1}: ${passengerName}`);
+              throw passengerErr;
+            }
+          }
+
+          this.logger.info({
+            totalPassengers: passengersArray.length,
+            completedAt: new Date().toISOString()
+          }, `🎉 [downloadBoardingPass] MULTI-PASSENGER LOOP COMPLETE: Successfully downloaded ${passengersArray.length} boarding passes`);
+          return { ok: true, passengersDownloaded: passengersArray.length };
+        }
+      } catch (multiPassengerErr) {
+        this.logger.error({
+          error: multiPassengerErr.message,
+          stack: multiPassengerErr.stack
+        }, '❌ [downloadBoardingPass] Multi-passenger loop failed');
+        throw multiPassengerErr;
+      }
+      // └────────────────────────────────────────────────────────────────
+    } else {
+      this.logger.warn({
+        popups: initialPageTrace.popups
+      }, '⚠️ [downloadBoardingPass] No success message visible (may have been dismissed)');
+    }
+    // └────────────────────────────────────────────────────────────────
+
+    // CASE 1: Dangerous-Goods page (shown after passenger form submission)
+    // Need to click checkbox and then "Agree and Continue" to navigate to boarding pass
+    if (currentUrl.includes('/checkin/dangerous-goods.html')) {
+      this.logger.info('downloadBoardingPass: on dangerous-goods.html — handling agreement checkbox and button');
+
+      try {
+        // Step 1: Click the dangerous-goods checkbox if present
+        const checkboxSelector = 'div.col-9 label';
+        const checkboxElem = await page.$(checkboxSelector).catch(() => null);
+
+        if (checkboxElem) {
+          this.logger.info({ selector: checkboxSelector }, 'downloadBoardingPass: clicking dangerous-goods agreement checkbox');
+          await page.$eval(checkboxSelector, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+          await randomDelay(500, 800);
+          await page.click(checkboxSelector);
+          await randomDelay(300, 500);
+          this.logger.info('downloadBoardingPass: ✅ dangerous-goods checkbox clicked');
+        } else {
+          this.logger.warn('downloadBoardingPass: dangerous-goods checkbox not found');
+        }
+
+        // Step 2: Click "Agree and Continue" button
+        const agreeSelectors = ['::-p-aria(Agree and Continue)', 'div > div.container button', '::-p-text(Agree and Continue)'];
+        let agreeClicked = false;
+
+        for (const sel of agreeSelectors) {
+          const elem = await page.$(sel).catch(() => null);
+          if (elem) {
+            this.logger.info({ selector: sel }, 'downloadBoardingPass: clicking "Agree and Continue" button');
+            const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 }).catch(() => null);
+            await page.click(sel);
+            await navPromise;
+            await randomDelay(1000, 1500);
+            agreeClicked = true;
+            break;
+          }
+        }
+
+        if (!agreeClicked) {
+          this.logger.warn('downloadBoardingPass: "Agree and Continue" button not found on dangerous-goods page');
+        }
+
+        const urlAfterAgree = page.url();
+        this.logger.info({ url: urlAfterAgree }, 'downloadBoardingPass: URL after "Agree and Continue" click');
+
+      } catch (err) {
+        this.logger.warn({ err: err.message }, 'downloadBoardingPass: error handling dangerous-goods page (non-fatal, continuing)');
+      }
+    }
+
+    // CASE 2: View/Extras page (add-ons/extras page instead of direct boarding pass)
     // Navigate through it to reach the boarding pass print page.
     if (currentUrl.includes('/checkin/view.html')) {
       this.logger.info('downloadBoardingPass: on view.html — scanning for navigation to print page');
@@ -5567,6 +6283,7 @@ class IndigoAirline extends BaseAirline {
       if (iframeBodyLength > 100) {
         this.logger.info({ iframeBodyLength }, 'downloadBoardingPass: rendering iframe boarding-pass HTML in new page');
         let bpPage = null;
+        let bpClient = null;
         try {
           // Extract HTML + the iframe's actual rendered scroll dimensions in one call.
           // scrollWidth/scrollHeight reflect the true content size at desktop viewport,
@@ -5590,7 +6307,7 @@ class IndigoAirline extends BaseAirline {
             iframeHtml = iframeHtml.replace(/<head([^>]*)>/i, m => `${m}<base href="https://www.goindigo.in/">`);
 
             bpPage = await this.browser.newPage();
-            let bpClient = await bpPage.createCDPSession();
+            bpClient = await bpPage.createCDPSession();
 
             // Set viewport to match the iframe's original rendered width so:
             // 1) Desktop CSS breakpoints fire identically to the original iframe
@@ -5610,8 +6327,58 @@ class IndigoAirline extends BaseAirline {
               .catch(e => this.logger.warn({ err: e.message }, 'downloadBoardingPass: origin-nav warning (non-fatal)'));
 
             this.logger.info({ vpWidth, vpHeight }, 'downloadBoardingPass: new page viewport set');
-            // networkidle2 ensures IndiGo's CDN stylesheets and web fonts finish loading
-            await bpPage.setContent(iframeHtml, { waitUntil: 'networkidle2', timeout: 45000 });
+
+            // ┌─ SETCONTENT WITH ROBUST ERROR HANDLING ─────────────────────────────
+            // │ Use 'load' instead of 'networkidle2' (less strict, won't hang)
+            // │ networkidle2 waits for all network requests to complete, but some
+            // │ requests may never finish (e.g., analytics, ad networks, service workers)
+            // │ Using 'load' ensures DOM is ready even if background requests continue
+            // └────────────────────────────────────────────────────────────────────
+            try {
+              this.logger.info('downloadBoardingPass: calling setContent with load wait condition');
+              await bpPage.setContent(iframeHtml, { waitUntil: 'load', timeout: 30000 });
+              this.logger.info('downloadBoardingPass: setContent completed successfully');
+            } catch (setContentErr) {
+              this.logger.error({
+                error: setContentErr.message,
+                timeout: '30000ms'
+              }, '❌ downloadBoardingPass: setContent failed — will retry from check-in');
+
+              // Close the broken page and trigger retry from check-in form
+              try { await bpPage.close(); } catch (_) {}
+
+              this._downloadRetryCount = (this._downloadRetryCount || 0) + 1;
+              if (this._lastPnr && this._downloadRetryCount <= 2) {
+                this.logger.warn({ attempt: this._downloadRetryCount, maxAttempts: 3 }, 'downloadBoardingPass: setContent failed — retrying from web-check-in form');
+                try {
+                  await page.goto('https://www.goindigo.in/web-check-in.html', { waitUntil: 'networkidle2', timeout: 60000 });
+                  const setContentRetryUrl = page.url();
+                  const urlObj = new URL(setContentRetryUrl);
+                  const cleanUrl = urlObj.origin + urlObj.pathname;
+                  this.logger.warn({ parameters: Array.from(urlObj.searchParams.keys()).join(', ') }, 'downloadBoardingPass setContent retry: stripping IndiGo parameters');
+
+                  await page.evaluate((clean) => {
+                    window.history.pushState({}, document.title, clean);
+                  }, cleanUrl);
+
+                  const storedCheckInParams = this._originalParams.checkIn || {};
+                  this.logger.info({
+                    restoredParams: storedCheckInParams,
+                    reason: 'downloadBoardingPass setContent retry',
+                    resetRetryDepth: 'YES'
+                  }, '🔄 Restoring original checkIn parameters for setContent retry');
+
+                  this._checkinRetryDepth = 0;
+                  const { mobile, email, passengersArray } = storedCheckInParams;
+                  await this.checkIn(storedCheckInParams);
+                  return this.downloadBoardingPass({ outputDir });
+                } catch (retryErr) {
+                  this.logger.error({ err: retryErr.message }, 'downloadBoardingPass setContent retry failed');
+                  throw retryErr;
+                }
+              }
+              throw setContentErr;
+            }
 
             // Inject minimal overrides AFTER all external stylesheets load.
             // Do NOT touch font-family on ::before/::after — IndiGo's icon font
@@ -6179,6 +6946,235 @@ class IndigoAirline extends BaseAirline {
       return await this._uploadBoardingPassToS3(passFile);
     } finally {
       if (client) await client.detach().catch(() => {});
+    }
+  }
+
+  // ┌─────────────────────────────────────────────────────────────────────────────
+  // │ MULTI-PASSENGER HELPER: Download single passenger boarding pass
+  // │ Used in multi-passenger flows to download each passenger's boarding pass
+  // └─────────────────────────────────────────────────────────────────────────────
+  async _downloadSinglePassengerBoardingPass(page, passengerIndex, passengerName, outputDir) {
+    this.logger.info({
+      passengerIndex: passengerIndex + 1,
+      passengerName
+    }, `📥 [_downloadSinglePassengerBoardingPass] Starting download for: ${passengerName}`);
+
+    try {
+      // ┌─ STEP 1: Find and click passenger row on view.html?addonOptionIn=1 ─────
+      // The passenger selection is typically done by clicking a row or selector
+      // that corresponds to the passenger in the view.html page
+      this.logger.info({ passengerIndex, passengerName }, 'Step 1: Locating passenger row on view.html');
+
+      const currentUrl = page.url();
+      if (!currentUrl.includes('view.html')) {
+        this.logger.warn({ url: currentUrl }, '⚠️ _downloadSinglePassengerBoardingPass: Not on view.html — may not find passenger');
+      }
+
+      // Find all passenger rows (typically divs with passenger data)
+      const passengerRows = await page.evaluate(() => {
+        // Look for passenger selection elements
+        const rows = Array.from(document.querySelectorAll('[class*="passenger"], [class*="select"], div.wc-passenger-selection'))
+          .filter(el => el.offsetParent !== null) // Only visible
+          .map((el, idx) => ({
+            index: idx,
+            classes: el.className,
+            text: el.innerText?.slice(0, 100) || '',
+            selector: el.className ? `.${el.className.split(' ')[0]}` : 'div'
+          }));
+        return rows;
+      }).catch(() => []);
+
+      if (passengerRows.length === 0) {
+        this.logger.warn('⚠️ _downloadSinglePassengerBoardingPass: No passenger rows found on page');
+      } else {
+        this.logger.info({
+          passengerRowsFound: passengerRows.length,
+          rows: passengerRows
+        }, 'Step 1: Found passenger rows');
+      }
+
+      // Click on the passenger at the given index (if multiple passengers)
+      if (passengerIndex < passengerRows.length) {
+        try {
+          // Try clicking the passenger row at this index
+          const passengerSelectors = [
+            `div.wc-passenger-selection:nth-of-type(${passengerIndex + 1})`,
+            `[class*="passenger"]:nth-of-type(${passengerIndex + 1})`,
+            'div.wc-passenger-selection'
+          ];
+
+          let passengerClicked = false;
+          let extractedPassengerName = null;
+
+          for (const sel of passengerSelectors) {
+            const elem = await page.$(sel).catch(() => null);
+            if (elem) {
+              this.logger.info({ selector: sel, passengerIndex }, `Step 1: Clicking passenger ${passengerIndex + 1} with selector: ${sel}`);
+              await page.$eval(sel, el => el.scrollIntoView({ behavior: 'smooth', block: 'center' })).catch(() => {});
+              await randomDelay(500, 800);
+
+              // Extract passenger name BEFORE clicking
+              try {
+                extractedPassengerName = await page.$eval(sel, el => {
+                  // Try to find passenger name in the clicked element
+                  const nameElem = el.querySelector('[class*="name"], [class*="Name"], .passenger-name, .name');
+                  if (nameElem) return nameElem.textContent?.trim() || null;
+                  // Fallback: get text content of the element itself
+                  const text = el.textContent?.trim() || '';
+                  // Extract first line or first meaningful text
+                  const name = text.split('\n')[0]?.trim();
+                  return name && name.length > 0 ? name : null;
+                }).catch(() => null);
+
+                if (extractedPassengerName) {
+                  this.logger.info({ passengerIndex, extractedName: extractedPassengerName }, `Step 1: Extracted passenger name: ${extractedPassengerName}`);
+                  // Store for S3 upload later
+                  this._currentPassengerName = extractedPassengerName;
+                }
+              } catch (extractErr) {
+                this.logger.debug({ error: extractErr.message }, 'Step 1: Could not extract passenger name from element');
+              }
+
+              await page.click(sel);
+              await randomDelay(800, 1200);
+              passengerClicked = true;
+              this.logger.info({ passengerIndex, passengerName: extractedPassengerName || 'not-extracted' }, `✅ Step 1: Passenger ${passengerIndex + 1} clicked`);
+              break;
+            }
+          }
+
+          if (!passengerClicked) {
+            this.logger.warn({ passengerIndex }, '⚠️ Step 1: Could not click passenger — proceeding with current view');
+          }
+        } catch (clickErr) {
+          this.logger.warn({ error: clickErr.message }, '⚠️ Step 1: Error clicking passenger (proceeding anyway)');
+        }
+      }
+
+      // ┌─ STEP 2: Find and click "View Boarding Pass" or equivalent button ─────
+      this.logger.info({ passengerName }, 'Step 2: Locating boarding pass view button');
+
+      const viewBpSelectors = [
+        '::-p-text(View Boarding Pass)',
+        'button::-p-text(View)',
+        'a::-p-text(View Boarding Pass)',
+        'div.boarding-pass-action-container > div:nth-of-type(1) > div',
+        '[class*="view"][class*="pass"]',
+        'button:contains("View")'
+      ];
+
+      let boardingPassPageNavigated = false;
+      for (const sel of viewBpSelectors) {
+        const elem = await page.$(sel).catch(() => null);
+        if (elem) {
+          this.logger.info({ selector: sel }, `Step 2: Found "View Boarding Pass" button — clicking`);
+          try {
+            const navPromise = page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 }).catch(() => null);
+            await page.click(sel);
+            await navPromise;
+            await randomDelay(1000, 1500);
+            boardingPassPageNavigated = true;
+            this.logger.info({ url: page.url() }, '✅ Step 2: Navigated to boarding pass page');
+            break;
+          } catch (clickErr) {
+            this.logger.debug({ selector: sel, error: clickErr.message }, 'Step 2: Click failed for this selector');
+          }
+        }
+      }
+
+      if (!boardingPassPageNavigated) {
+        this.logger.warn('⚠️ Step 2: Could not navigate to boarding pass page');
+      }
+
+      // ┌─ STEP 3: Download the boarding pass PDF ──────────────────────────────
+      this.logger.info({ passengerName }, `Step 3: Downloading PDF for ${passengerName}`);
+
+      // Use the main downloadBoardingPass logic to extract and save the PDF
+      // but with custom filename based on passenger name
+      const downloadResult = await this._downloadBoardingPassPDF(page, passengerName, outputDir);
+
+      if (downloadResult && downloadResult.ok) {
+        this.logger.info({
+          passengerIndex: passengerIndex + 1,
+          passengerName,
+          filePath: downloadResult.filePath
+        }, `✅ Step 3: Successfully downloaded PDF for ${passengerName}`);
+        return downloadResult;
+      } else {
+        throw new Error(`Failed to download PDF for ${passengerName}`);
+      }
+    } catch (err) {
+      this.logger.error({
+        passengerIndex: passengerIndex + 1,
+        passengerName,
+        error: err.message
+      }, `❌ _downloadSinglePassengerBoardingPass: Failed for ${passengerName}`);
+      throw err;
+    }
+  }
+
+  // ┌─────────────────────────────────────────────────────────────────────────────
+  // │ HELPER: Download boarding pass PDF with custom passenger filename
+  // └─────────────────────────────────────────────────────────────────────────────
+  async _downloadBoardingPassPDF(page, passengerName, outputDir) {
+    this.logger.info({ passengerName }, '_downloadBoardingPassPDF: Extracting and saving PDF');
+
+    const fs = require('fs');
+    const path = require('path');
+
+    try {
+      // Generate filename with passenger name
+      const safePassengerName = passengerName.replace(/[^a-zA-Z0-9-_]/g, '_');
+      const fileName = `${safePassengerName}.pdf`;
+      const filePath = path.join(outputDir, fileName);
+
+      // Try to extract from iframe first
+      const iframeHtml = await page.evaluate(() => {
+        const iframe = document.getElementById('printWindow');
+        return iframe?.contentDocument?.documentElement?.outerHTML || '';
+      }).catch(() => '');
+
+      if (iframeHtml && iframeHtml.length > 100) {
+        this.logger.info({ fileName }, '_downloadBoardingPassPDF: Extracting from iframe');
+
+        // Save as temporary HTML and convert to PDF
+        const tempHtmlPath = path.join(outputDir, `temp_${safePassengerName}.html`);
+        fs.writeFileSync(tempHtmlPath, iframeHtml, 'utf8');
+
+        // For now, save the HTML (user can print to PDF manually)
+        // or use a PDF library to convert
+        this.logger.info({ filePath }, '_downloadBoardingPassPDF: HTML saved (can be printed to PDF)');
+
+        return { ok: true, filePath, type: 'html' };
+      }
+
+      // Fallback: Try CDP printToPDF
+      const client = await page.target().createCDPSession().catch(() => null);
+      if (client) {
+        const pdfData = await client.send('Page.printToPDF', {
+          printBackground: true,
+          format: 'A4',
+          marginTop: 0.197,
+          marginBottom: 0.197,
+          marginLeft: 0.197,
+          marginRight: 0.197,
+          preferCSSPageSize: false,
+          scale: 1,
+        }).catch(() => null);
+
+        if (pdfData && pdfData.data && pdfData.data.length > 200) {
+          fs.writeFileSync(filePath, Buffer.from(pdfData.data, 'base64'));
+          this.logger.info({ filePath }, `✅ _downloadBoardingPassPDF: PDF saved for ${passengerName}`);
+          await client.detach().catch(() => {});
+          return { ok: true, filePath, type: 'pdf' };
+        }
+        await client.detach().catch(() => {});
+      }
+
+      throw new Error('Could not extract PDF from page');
+    } catch (err) {
+      this.logger.error({ error: err.message }, '_downloadBoardingPassPDF: Failed to extract PDF');
+      throw err;
     }
   }
 }

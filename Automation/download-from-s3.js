@@ -14,7 +14,7 @@ const path = require('path');
 const args = process.argv.slice(2);
 const pnr = args[0] || 'W61NUI';
 const airline = args[1] || 'indigo';
-const date = args[2] || '2026-05-15';
+const passenger = args[2] || '';
 
 console.log('\n' + '='.repeat(70));
 console.log('🔐 S3 DOWNLOAD WITH AWS CREDENTIALS');
@@ -22,7 +22,7 @@ console.log('='.repeat(70));
 console.log(`\n📋 Parameters:`);
 console.log(`   PNR: ${pnr}`);
 console.log(`   Airline: ${airline}`);
-console.log(`   Date: ${date}\n`);
+console.log(`   Passenger: ${passenger || '(all passengers)'}\n`);
 
 // ┌─ INITIALIZE S3 CLIENT WITH AWS CREDENTIALS ────────────────────────
 const s3Client = new S3Client({
@@ -38,13 +38,19 @@ console.log(`   Region: ${process.env.AWS_REGION || 'ap-south-2'}`);
 console.log(`   Access Key: ${process.env.AWS_ACCESS_KEY_ID?.slice(0, 10)}...`);
 console.log(`   Secret Key: ${process.env.AWS_SECRET_ACCESS_KEY ? '✓ Loaded' : '✗ Missing'}\n`);
 
-// ┌─ BUILD S3 KEY ─────────────────────────────────────────────────────
-const airlineFormatted = airline.charAt(0).toUpperCase() + airline.slice(1);
-const s3Key = `boarding-passes/${airlineFormatted}/${pnr}/${date}`;
+// ┌─ BUILD S3 KEY PREFIX ──────────────────────────────────────────────
+// Format: boarding-passes/AIRLINE/PNR/  (list all passengers under PNR)
+// Or:     boarding-passes/AIRLINE/PNR/PASSENGER_NAME.pdf  (specific passenger)
+const safeAirline = airline.replace(/[^a-zA-Z0-9-_]/g, '_');
+const safePnr = pnr.replace(/[^a-zA-Z0-9-_]/g, '_');
+const safePassenger = passenger ? passenger.replace(/[^a-zA-Z0-9-_]/g, '_') : '';
+const s3Key = safePassenger
+  ? `boarding-passes/${safeAirline}/${safePnr}/${safePassenger}.pdf`
+  : `boarding-passes/${safeAirline}/${safePnr}/`;
 
 console.log('📂 S3 Path:');
 console.log(`   Bucket: ${process.env.AWS_S3_BUCKET || 'uniglobe-audit'}`);
-console.log(`   Key prefix: ${s3Key}\n`);
+console.log(`   Key: ${s3Key}\n`);
 
 // ┌─ DOWNLOAD FROM S3 ─────────────────────────────────────────────────
 async function downloadFromS3() {

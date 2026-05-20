@@ -64,13 +64,21 @@ class S3Uploader {
       const fileBuffer = await fs.readFile(filePath);
       const fileName = path.basename(filePath);
 
-      // ┌─ STEP 2: CREATE S3 KEY (organized folder structure) ─────────
-      // Format: boarding-passes/AIRLINE/PNR/YYYY-MM-DD/FILENAME.pdf
-      const now = new Date();
-      const date = now.toISOString().slice(0, 10);
+      // ┌─ STEP 2: CREATE S3 KEY ──────────────────────────────────────
+      // Format: boarding-passes/AIRLINE/PNR/PASSENGER_NAME.pdf
+      // One file per PNR + passenger — always overrides the previous upload
+      // Extract ONLY the passenger name (first part before "|")
       const safeAirline = (airline || 'unknown').replace(/[^a-zA-Z0-9-_]/g, '_');
       const safePnr = (pnr || 'unknown').replace(/[^a-zA-Z0-9-_]/g, '_');
-      const s3Key = `boarding-passes/${safeAirline}/${safePnr}/${date}/${fileName}`;
+
+      // Clean passenger name: extract first part before "|" and remove extra spaces
+      let cleanPassenger = (passenger || 'unknown').trim();
+      if (cleanPassenger.includes('|')) {
+        cleanPassenger = cleanPassenger.split('|')[0].trim(); // Get first part only
+      }
+      const safePassenger = cleanPassenger.replace(/[^a-zA-Z0-9-_\s]/g, '_').trim();
+
+      const s3Key = `boarding-passes/${safeAirline}/${safePnr}/${safePassenger}.pdf`;
 
       this.logger.info({
         bucket: this.bucket,
