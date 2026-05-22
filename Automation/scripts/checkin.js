@@ -16,12 +16,41 @@ process.on('uncaughtException', suppressEpermLighthouse);
 process.on('unhandledRejection', suppressEpermLighthouse);
 
 function parseArgs() {
-  const args = Object.fromEntries(
-    process.argv.slice(2).map((a) => {
-      const [k, v] = a.replace(/^--/, '').split('=');
-      return [k, v ?? true];
-    })
-  );
+  const rawArgv = process.argv.slice(2);
+
+  // Improved parsing: Handle multi-word values + PowerShell escape characters
+  const args = {};
+  for (let i = 0; i < rawArgv.length; i++) {
+    let arg = rawArgv[i];
+
+    // Remove PowerShell escape characters FIRST (^ used for line continuation)
+    arg = arg.replace(/\^/g, '');
+
+    // Skip if not a flag
+    if (!arg.startsWith('--')) {
+      continue;
+    }
+
+    // Extract key and value from --key=value or --key
+    const cleanArg = arg.replace(/^--/, '');
+    const eqIndex = cleanArg.indexOf('=');
+
+    if (eqIndex === -1) {
+      // Flag without value (--key)
+      args[cleanArg] = true;
+    } else {
+      // Flag with value (--key=value)
+      const k = cleanArg.substring(0, eqIndex);
+      let v = cleanArg.substring(eqIndex + 1);
+
+      // Handle quoted values (remove outer quotes if present)
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+
+      args[k] = v;
+    }
+  };
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   // REQUIRED PARAMETERS
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, ForeignKey, TIMESTAMP, Text
+from sqlalchemy import Column, String, ForeignKey, TIMESTAMP, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 import uuid
 
@@ -15,4 +15,5 @@ class BoardingPass(Base):
     file_url = Column(Text)
     gate = Column(String(10))
     boarding_time = Column(TIMESTAMP)
-    created_at = Column(TIMESTAMP)
+    created_at = Column(TIMESTAMP, default=func.now())
+    updated_at = Column(TIMESTAMP, default=func.now(), onupdate=func.now())

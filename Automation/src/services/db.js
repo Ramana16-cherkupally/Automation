@@ -74,7 +74,7 @@ async function updateBoardingPassSuccess(ticketId, s3Result, gate = null, boardi
     const result = await pool.query(query, [
       ticketId,
       'success',
-      s3Result?.s3Url || s3Result?.s3Key,
+      s3Result?.httpsUrl || s3Result?.s3Url || s3Result?.s3Key,  // Use HTTPS URL for browser access
       gate || null,
       boardingTime || null,
     ]);
@@ -82,6 +82,7 @@ async function updateBoardingPassSuccess(ticketId, s3Result, gate = null, boardi
     logger.info({
       ticket_id: ticketId,
       status: 'success',
+      https_url: s3Result?.httpsUrl,
       s3_url: s3Result?.s3Url,
       gate,
       boarding_time: boardingTime,

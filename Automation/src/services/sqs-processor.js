@@ -5,6 +5,7 @@
 
 const SQSConsumer = require('./sqs-consumer');
 const logger = require('../utils/logger');
+const { associateTag } = require('./zoho-desk');
 
 class SQSProcessor {
   constructor(automationRunner) {
@@ -254,22 +255,94 @@ class SQSProcessor {
             messageId,
             pnr,
             booking_id,
-            s3Results: result.checkInResults,
+            passengersProcessed: result.passengersDownloaded || 0,
           }, `✅ Automation completed successfully`);
 
-          totalSuccess = result.totalSuccess || 1;
+          totalSuccess = result.totalSuccess || result.passengersDownloaded || 1;
           totalFailed = result.totalFailed || 0;
           checkInResults.push(...(result.checkInResults || []));
+
+          // ┌─ TAG ZOHO TICKETS BASED ON PASSENGER STATUS ──────────────────
+          // For multi-passenger: tag each passenger based on their status
+          if (result.checkInResults && result.checkInResults.length > 0) {
+            for (const passengerResult of result.checkInResults) {
+              if (passengerResult.ticketId) {
+                try {
+                  // Map passenger status to Zoho tag
+                  let zohoTag = 'check-in-failed';  // Default tag
+
+                  if (passengerResult.status === 'success' || passengerResult.status === 'check_in_success') {
+                    zohoTag = 'boarding-pass-downloaded';
+                  } else if (passengerResult.status === 'web_check_in_closed') {
+                    zohoTag = 'web-check-in-closed';
+                  } else if (passengerResult.status === 'check_in_success_awaiting_boarding_pass') {
+                    zohoTag = 'check-in-completed-awaiting-boarding-pass';
+                  } else if (passengerResult.status === 's3_upload_failed') {
+                    zohoTag = 'boarding-pass-download-s3-failed';
+                  } else if (passengerResult.status === 'automation_error') {
+                    zohoTag = 'check-in-automation-error';
+                  } else if (passengerResult.status === 'unexpected_page_state') {
+                    zohoTag = 'unexpected-page-state';
+                  }
+
+                  await associateTag(passengerResult.ticketId, zohoTag);
+                  this.logger.info({
+                    ticketId: passengerResult.ticketId,
+                    passengerName: passengerResult.passengerName,
+                    status: passengerResult.status,
+                    tag: zohoTag,
+                  }, `✅ Zoho Desk: Tagged ${zohoTag} (status: ${passengerResult.status})`);
+                } catch (tagErr) {
+                  this.logger.warn({
+                    ticketId: passengerResult.ticketId,
+                    error: tagErr.message,
+                  }, '⚠️ Failed to tag Zoho (non-fatal)');
+                }
+              }
+            }
+          }
+          // └────────────────────────────────────────────────────────────
 
         } else {
           this.logger.warn({
             messageId,
             pnr,
-            error: result.error,
+            error: result.error?.message || 'Unknown error',
           }, `⚠️ Automation encountered errors`);
 
-          totalFailed = result.totalFailed || 1;
+          totalFailed = result.totalFailed || passengers?.length || 1;
           checkInResults.push(...(result.checkInResults || []));
+
+          // ┌─ TAG ZOHO TICKETS FOR FAILED PASSENGERS ──────────────────
+          // Mark all passengers as failed
+          if (passengers && passengers.length > 0) {
+            for (const passenger of passengers) {
+              if (passenger.ticket_id) {
+                try {
+                  const errorReason = result.error?.message || 'Automation failed';
+                  // Map error to Zoho tag
+                  let zohroTag = 'check-in-failed';
+                  if (errorReason.includes('already checked in') || errorReason.includes('web check-in closed')) {
+                    zohroTag = 'already-checked-in';
+                  } else if (errorReason.includes('invalid')) {
+                    zohroTag = 'invalid-credentials';
+                  }
+
+                  await associateTag(passenger.ticket_id, zohroTag);
+                  this.logger.info({
+                    ticketId: passenger.ticket_id,
+                    tag: zohroTag,
+                  }, `⚠️ Zoho Desk: Tagged ${zohroTag}`);
+                } catch (tagErr) {
+                  this.logger.warn({
+                    ticketId: passenger.ticket_id,
+                    error: tagErr.message,
+                  }, '⚠️ Failed to tag Zoho (non-fatal)');
+                }
+              }
+            }
+          }
+          // └────────────────────────────────────────────────────────────
         }
 
       } catch (err) {
@@ -280,6 +353,27 @@ class SQSProcessor {
         }, `❌ Automation error - will retry`);
 
         totalFailed++;
+
+        // Mark all passengers as pending in database
+        const db = require('./db');
+        if (passengers && passengers.length > 0) {
+          for (const passenger of passengers) {
+            if (passenger.ticket_id) {
+              try {
+                await db.updateBoardingPassPending(passenger.ticket_id, 'automation_error');
+                this.logger.info({
+                  ticketId: passenger.ticket_id,
+                  status: 'pending'
+                }, '📌 Database: marked PENDING (automation error)');
+              } catch (dbErr) {
+                this.logger.error({
+                  ticketId: passenger.ticket_id,
+                  error: dbErr.message
+                }, '❌ Database update failed');
+              }
+            }
+          }
+        }
       }
 
       // ┌─ STEP 6: Summary and cleanup ────────────────────────────

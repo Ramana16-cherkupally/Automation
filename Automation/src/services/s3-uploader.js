@@ -25,7 +25,7 @@ class S3Uploader {
     }
 
     this.enabled = true;
-    this.region = process.env.AWS_REGION || 'ap-south-1';
+    this.region = process.env.AWS_REGION || 'ap-south-2';
     this.bucket = process.env.AWS_S3_BUCKET || 'boarding-passes';
 
     this.s3Client = new S3Client({
@@ -109,8 +109,13 @@ class S3Uploader {
       const s3Url = `s3://${this.bucket}/${s3Key}`;
       const consoleUrl = `https://s3.console.aws.amazon.com/s3/object/${this.bucket}?prefix=${encodeURIComponent(s3Key)}`;
 
+      // ┌─ CONSTRUCT S3 URLS ───────────────────────────────────────────
+      // Generate HTTPS URL for browser access
+      const httpsUrl = `https://${this.bucket}.s3.${this.region}.amazonaws.com/${s3Key}`;
+
       this.logger.info({
         s3Url,
+        httpsUrl,
         s3Key,
         consoleUrl,
         etag: response.ETag,
@@ -119,9 +124,12 @@ class S3Uploader {
       return {
         success: true,
         s3Url,
+        httpsUrl,
         s3Key,
         bucket: this.bucket,
         region: this.region,
+        consoleUrl,
+        presignedUrl: null,  // TODO: Generate presigned URL if 7-day access needed
       };
     } catch (err) {
       this.logger.error({

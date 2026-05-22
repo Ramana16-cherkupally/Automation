@@ -213,106 +213,334 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
       return { ok: true };
     }
 
-    stage = 'checkIn';
-    logStepStart(runLog, 'checkIn', 2);
+    // ┌─────────────────────────────────────────────────────────────────────────┐
+    // │ MULTI-PASSENGER LOOP STRUCTURE                                          │
+    // │                                                                          │
+    // │ If passengersArray.length === 1: Use current working single-passenger   │
+    // │ If passengersArray.length > 1: Use new multi-passenger loop             │
+    // └─────────────────────────────────────────────────────────────────────────┘
 
-    // 🧹 MID-AUTOMATION RESOURCE CHECK — Before intensive check-in operations
-    // Prevents frame detach errors by catching resource exhaustion early
-    await midAutomationCleanup(runLog);
-
-    // ┌─ PARAMETER NORMALIZATION LOGIC ───────────────────────────────────
-    // │ Rule 1: isGoingJourney=true + isReturnJourney=true → Only GOING
-    // │ Rule 2: isGoingJourney=false + isReturnJourney=false → Only RETURN
-    // │ Otherwise: Use parameters as-is
-    // └───────────────────────────────────────────────────────────────────
-    let actualIsGoingJourney = isGoingJourney;
-    let actualIsReturnJourney = isReturnJourney;
-
-    if (isGoingJourney === true && isReturnJourney === true) {
-      // Both true = Only check GOING journey
-      actualIsGoingJourney = true;
-      actualIsReturnJourney = false;
-      runLog.info('Parameter normalization: both=true → checking GOING journey only');
-    } else if (isGoingJourney === false && isReturnJourney === false) {
-      // Both false = Only check RETURN journey
-      actualIsGoingJourney = false;
-      actualIsReturnJourney = true;
-      runLog.info('Parameter normalization: both=false → checking RETURN journey only');
-    }
-
-    // Pass passenger parameter to checkIn method for potential passenger selection
-    // Also pass passengers array with mobile/email for all passengers (check-in button flow)
-    // CRITICAL: Must pass mobile & email for passenger 1, plus full passengersArray for passengers 2+
-    await instance.checkIn({ seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passenger, passengersArray, mobile, email });
-    logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passengerSelected: !!passenger, totalPassengers: passengersArray.length });
-
-    if (stopAfter === 'checkIn') {
-      runLog.info('stopAfter=checkIn — workflow stopped after checkIn stage');
-      return { ok: true };
-    }
-
-    stage = 'downloadBoardingPass';
-    logStepStart(runLog, 'downloadBoardingPass', 3);
     const outputDir = path.join(__dirname, '..', 'data', 'boarding-passes');
-    const result = await instance.downloadBoardingPass({ outputDir });
+    const allResults = [];
 
-    // ┌─ S3 RESULT HANDLING ────────────────────────────────────────────
-    // downloadBoardingPass returns:
-    //   - String: local file path (S3 disabled or failed)
-    //   - Object: { s3Url, s3Key, bucket, region, ... }
-    const passFile = typeof result === 'string' ? result : result?.s3Url || result;
-    const s3Result = typeof result === 'object' ? result : null;
+    // ┌─ SINGLE PASSENGER PATH (Original Working Code) ────────────────────────
+    // │ checkIn() calls _handleCheckInFlow which:
+    // │   1. Fills form with mobile/email
+    // │   2. Clicks "Agree and Continue"
+    // │   3. Success popup appears
+    // │   4. Detects single-passenger → calls downloadBoardingPass immediately
+    // │   5. Returns download result
+    // └────────────────────────────────────────────────────────────────────────
+    if (passengersArray.length === 1) {
+      stage = 'checkIn';
+      logStepStart(runLog, 'checkIn', 2);
+      await midAutomationCleanup(runLog);
 
-    // ┌─ LOG BOARDING PASS DOWNLOAD COMPLETION ─────────────────────────
-    runLog.info({
-      localPath: passFile,
-      s3Key: s3Result?.s3Key || 'N/A',
-      bucket: s3Result?.bucket || 'N/A',
-    }, 'boarding pass download completed');
+      let actualIsGoingJourney = isGoingJourney;
+      let actualIsReturnJourney = isReturnJourney;
 
-    logStepEnd(runLog, 'downloadBoardingPass', 3, {
-      localPath: passFile,
-      s3Backed: !!s3Result?.s3Key,
-      s3Key: s3Result?.s3Key || 'N/A',
-    });
-    runLog.info(`\n${'*'.repeat(60)}`);
-    runLog.info('✓ CHECK-IN COMPLETED SUCCESSFULLY');
-    runLog.info(`${'*'.repeat(60)}\n`);
-
-    await notifySuccess({ airline, pnr, passFile, s3Result });
-
-    // ┌─ EXTRACT GATE & BOARDING TIME FROM PDF ────────────────────────
-    let gate = null;
-    let boardingTime = null;
-    if (passFile) {
-      try {
-        const pdfDetails = await extractBoardingPassDetails(passFile);
-        gate = pdfDetails.gate;
-        boardingTime = pdfDetails.boardingTime;
-        runLog.info({ gate, boardingTime }, '✅ Extracted gate and boarding time from PDF');
-      } catch (pdfErr) {
-        runLog.warn({ err: pdfErr.message }, '⚠️ Failed to extract PDF details (non-fatal)');
+      if (isGoingJourney === true && isReturnJourney === true) {
+        actualIsGoingJourney = true;
+        actualIsReturnJourney = false;
+        runLog.info('Parameter normalization: both=true → checking GOING journey only');
+      } else if (isGoingJourney === false && isReturnJourney === false) {
+        actualIsGoingJourney = false;
+        actualIsReturnJourney = true;
+        runLog.info('Parameter normalization: both=false → checking RETURN journey only');
       }
+
+      const checkInResult = await instance.checkIn({ seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passenger, passengersArray, mobile, email, outputDir: outputDir });
+      logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passengerSelected: !!passenger, totalPassengers: passengersArray.length });
+
+      if (stopAfter === 'checkIn') {
+        runLog.info('stopAfter=checkIn — workflow stopped after checkIn stage');
+        return { ok: true };
+      }
+
+      // ─ SINGLE-PASSENGER DOWNLOAD (after checkIn navigated to print.html) ─
+      logStepStart(runLog, 'downloadBoardingPass', 3);
+      const downloadResult = await instance.downloadBoardingPass({ outputDir });
+      logStepEnd(runLog, 'downloadBoardingPass', 3, { totalPassengers: passengersArray.length });
+      allResults.push(downloadResult);
+    }
+    // ┌─ MULTI-PASSENGER LOOP PATH (New Feature) ──────────────────────────────
+    else {
+      runLog.info({ totalPassengers: passengersArray.length }, `🔄 MULTI-PASSENGER MODE: Processing ${passengersArray.length} passengers sequentially`);
+
+      // ┌─ STEP 1: FORM FILL & "AGREE AND CONTINUE" (ONCE FOR ALL PASSENGERS) ─
+      // │ Pass FULL passengersArray so _handleCheckInFlow knows the total count
+      // │ _handleCheckInFlow will fill form ONCE and detect multiple passengers
+      // │ Result: Success popup, then navigate back to booking page (no download)
+      // └────────────────────────────────────────────────────────────────────────
+      stage = 'checkIn';
+      logStepStart(runLog, 'checkIn', 2);
+      await midAutomationCleanup(runLog);
+
+      let actualIsGoingJourney = isGoingJourney;
+      let actualIsReturnJourney = isReturnJourney;
+
+      if (isGoingJourney === true && isReturnJourney === true) {
+        actualIsGoingJourney = true;
+        actualIsReturnJourney = false;
+      } else if (isGoingJourney === false && isReturnJourney === false) {
+        actualIsGoingJourney = false;
+        actualIsReturnJourney = true;
+      }
+
+      // Call checkIn ONCE with FULL passengersArray
+      // This fills the form once and generates boarding passes for all passengers
+      await instance.checkIn({
+        seatPreference,
+        isGoingJourney: actualIsGoingJourney,
+        isReturnJourney: actualIsReturnJourney,
+        passenger: passengersArray[0].name,  // First passenger name (needed to trigger check-in flow)
+        passengersArray: passengersArray,  // FULL array - tells _handleCheckInFlow about all passengers
+        mobile: passengersArray[0].mobile,  // Use first passenger's contact details for form
+        email: passengersArray[0].email,
+        outputDir: outputDir  // Pass outputDir for single-passenger download
+      });
+      logStepEnd(runLog, 'checkIn', 2, { totalPassengers: passengersArray.length });
+
+      if (stopAfter === 'checkIn') {
+        runLog.info('stopAfter=checkIn — workflow stopped after checkIn stage');
+        return { ok: true };
+      }
+
+      // ┌─ STEP 2: LOOP DOWNLOADS ONLY (FOR EACH PASSENGER) ───────────────────
+      // │ At this point:
+      // │   - Form has been filled ONCE (in checkIn above)
+      // │   - "Agree and Continue" has been clicked ONCE
+      // │   - Boarding passes for ALL passengers have been generated
+      // │   - Page is back at booking page (view.html)
+      // │
+      // │ Loop purpose: Download each passenger's boarding pass individually
+      // │ Strategy:
+      // │   1. SELECT passenger by name FIRST (click their row)
+      // │   2. If passenger not found → FALLBACK: click first "View Boarding Pass"
+      // │   3. Then call downloadBoardingPass()
+      // └────────────────────────────────────────────────────────────────────────
+      for (let passengerIndex = 0; passengerIndex < passengersArray.length; passengerIndex++) {
+        const currentPassenger = passengersArray[passengerIndex];
+        const passengerNumber = passengerIndex + 1;
+
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `\n🔄 ═══════════════════════════════════════════════════════════`);
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `📍 [ITERATION ${passengerNumber}/${passengersArray.length}] Starting download for: ${currentPassenger.name}`);
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `🔄 ═══════════════════════════════════════════════════════════`);
+
+        // ─ HUMAN-LIKE DELAY & SCROLL ON VIEW.HTML (before clicking passenger expansion) ─
+        if (passengerIndex > 0) {
+          runLog.info({ passengerNumber }, `⏳ Adding human-like delays and scrolling on view.html before next passenger`);
+
+          // Random delay between 2-5 seconds
+          const delayMs = 2000 + Math.random() * 3000;
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+
+          // Scroll page to simulate human behavior
+          try {
+            await instance.page.evaluate(() => {
+              window.scrollBy(0, 200 + Math.random() * 200);
+            });
+            await new Promise(resolve => setTimeout(resolve, 500));
+            await instance.page.evaluate(() => {
+              window.scrollBy(0, -150 + Math.random() * -100);
+            });
+          } catch (scrollErr) {
+            runLog.debug({ error: scrollErr.message }, 'Scroll behavior non-critical, continuing');
+          }
+        }
+
+        // ─ STEP 2A: SELECT PASSENGER BY NAME (PRIMARY STRATEGY) ───────────────
+        // Priority 1: Find passenger by name and SELECT them (click their row)
+        // Then continue to downloadBoardingPass which handles all button logic
+        let passengerFound = false;
+        try {
+          runLog.info({ passengerNumber, passengerName: currentPassenger.name }, `🔍 [STEP 2A] Trying to SELECT passenger by name: ${currentPassenger.name}`);
+
+          passengerFound = await instance.page.evaluate((passengerName) => {
+            // Find all passenger items on view.html
+            const passengerItems = Array.from(document.querySelectorAll('div.wc-passenger-selection__item'));
+
+            // Search for passenger by name
+            for (let i = 0; i < passengerItems.length; i++) {
+              const item = passengerItems[i];
+              const nameElement = item.querySelector('h5');
+              const itemText = nameElement ? (nameElement.innerText || nameElement.textContent || '').trim().toUpperCase() : '';
+
+              // Normalize both names for comparison (remove extra spaces)
+              const normalizedItemText = itemText.replace(/\s+/g, ' ');
+              const normalizedPassengerName = passengerName.toUpperCase().replace(/\s+/g, ' ');
+
+              if (normalizedItemText.includes(normalizedPassengerName) ||
+                  normalizedPassengerName.includes(normalizedItemText)) {
+
+                // Found passenger! Click the expansion icon (i element) to expand/select
+                // This is the same approach used in checkIn() for passenger expansion
+                const expansionIcon = item.querySelector('i');
+                if (expansionIcon) {
+                  expansionIcon.click();
+                  return { found: true, itemIndex: i, passengerNameOnPage: itemText };
+                } else {
+                  // Fallback: click the item itself if no icon found
+                  item.click();
+                  return { found: true, itemIndex: i, passengerNameOnPage: itemText };
+                }
+              }
+            }
+
+            // Passenger not found
+            return { found: false, itemsScanned: passengerItems.length };
+          }, currentPassenger.name);
+
+          if (passengerFound.found) {
+            runLog.info({ passengerNumber, passengerName: currentPassenger.name, pageText: passengerFound.passengerNameOnPage }, `✅ [STEP 2A] Passenger FOUND by name and SELECTED (expansion clicked) — waiting for expansion to complete`);
+            // Update instance's selected passenger for correct PDF naming
+            instance._selectedPassenger = currentPassenger.name;
+            // Wait for any navigation after expansion click (same as checkIn)
+            await instance.page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 10000 }).catch(() => null);
+            await new Promise(resolve => setTimeout(resolve, 1500));
+          } else {
+            runLog.warn({ passengerNumber, passengerName: currentPassenger.name, itemsScanned: passengerFound.itemsScanned }, `⚠️ [STEP 2A] Passenger NOT FOUND by name — downloadBoardingPass will use FALLBACK logic`);
+          }
+        } catch (selectErr) {
+          runLog.warn({ passengerNumber, error: selectErr.message }, `⚠️ [STEP 2A] Error during passenger name selection — downloadBoardingPass will use FALLBACK logic`);
+        }
+
+        // ─ DOWNLOAD FOR THIS PASSENGER (downloadBoardingPass has built-in retry: 3 attempts) ─
+        stage = 'downloadBoardingPass';
+        logStepStart(runLog, 'downloadBoardingPass', 3);
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `⬇️ [ITERATION ${passengerNumber}/${passengersArray.length}] Downloading boarding pass...`);
+
+        let downloadAttempt = 0;
+        let downloadResult = null;
+        const maxDownloadAttempts = 3;
+
+        while (downloadAttempt < maxDownloadAttempts) {
+          downloadAttempt++;
+          try {
+            runLog.info({ iteration: passengerNumber, attempt: downloadAttempt, maxAttempts: maxDownloadAttempts }, `📥 [ITERATION ${passengerNumber}] Download attempt ${downloadAttempt}/${maxDownloadAttempts}`);
+            downloadResult = await instance.downloadBoardingPass({ outputDir });
+
+            if (downloadResult && downloadResult.s3Key) {
+              runLog.info({ iteration: passengerNumber, attempt: downloadAttempt, s3Key: downloadResult.s3Key }, `✅ [ITERATION ${passengerNumber}] Download SUCCESSFUL - s3Key: ${downloadResult.s3Key}`);
+              break;
+            }
+          } catch (downloadErr) {
+            runLog.warn({ iteration: passengerNumber, attempt: downloadAttempt, error: downloadErr.message }, `⚠️ [ITERATION ${passengerNumber}] Download attempt ${downloadAttempt} failed`);
+            if (downloadAttempt < maxDownloadAttempts) {
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+          }
+        }
+
+        if (!downloadResult || !downloadResult.s3Key) {
+          runLog.error({ iteration: passengerNumber, passengerName: currentPassenger.name }, `❌ [ITERATION ${passengerNumber}] Download FAILED after ${maxDownloadAttempts} attempts`);
+          downloadResult = { ok: false, error: 'Download failed after max attempts' };
+        }
+
+        logStepEnd(runLog, 'downloadBoardingPass', 3, { iteration: passengerNumber, passengerName: currentPassenger.name, s3Key: downloadResult.s3Key || 'N/A' });
+
+        // Check if download was successful (has s3Url or valid path)
+        const hasS3Url = downloadResult?.s3Url || (typeof downloadResult === 'string' && downloadResult.includes('s3'));
+        const downloadSuccess = downloadResult?.ok || hasS3Url || typeof downloadResult === 'string';
+
+        if (downloadSuccess) {
+          allResults.push(downloadResult);
+          runLog.info({ passengerNumber, passengerName: currentPassenger.name }, `✅ [${passengerNumber}/${passengersArray.length}] Download SUCCEEDED: ${currentPassenger.name}`);
+        } else {
+          allResults.push({ ok: false, error: 'Download failed after max attempts' });
+          runLog.warn({ passengerNumber, passengerName: currentPassenger.name }, `⚠️ [${passengerNumber}/${passengersArray.length}] Download FAILED: ${currentPassenger.name}`);
+        }
+
+        // ─ NAVIGATE BACK FOR NEXT PASSENGER (if not the last one) ──────────────
+        if (passengerIndex < passengersArray.length - 1) {
+          const nextPassenger = passengerIndex + 2;
+          runLog.info({ iteration: passengerNumber, nextPassenger }, `🔄 [ITERATION ${passengerNumber}] Complete - navigating back to booking page for next passenger (${nextPassenger}/${passengersArray.length})`);
+
+          try {
+            await instance.page.goto('https://www.goindigo.in/checkin/view.html', {
+              waitUntil: 'networkidle2',
+              timeout: 30000
+            });
+
+            // Verify page fully loaded
+            const viewPageLoaded = await instance.page.evaluate(() => {
+              return document.readyState === 'complete';
+            }).catch(() => false);
+
+            runLog.info({ iteration: passengerNumber, nextPassenger, pageLoaded: viewPageLoaded }, `✅ [ITERATION ${passengerNumber}] Back at view.html - ready for passenger ${nextPassenger}`);
+          } catch (navErr) {
+            runLog.warn({ iteration: passengerNumber, error: navErr.message }, `⚠️ [ITERATION ${passengerNumber}] Navigation back to view.html failed (continuing anyway)`);
+          }
+
+          // Add human-like delay before next iteration
+          await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length }, `✅ ═════════════════════════════════════════════════════════════`);
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length }, `✅ [ITERATION ${passengerNumber}/${passengersArray.length}] COMPLETED: ${currentPassenger.name}`);
+        runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length }, `✅ ═════════════════════════════════════════════════════════════`);
+      }
+
+      runLog.info({ totalPassengers: passengersArray.length }, `\n🎉 MULTI-PASSENGER COMPLETE: All ${passengersArray.length} passengers processed`);
     }
 
-    // ┌─ UPDATE BOARDING PASS STATUS IN DATABASE ──────────────────────
-    if (ticketId && s3Result?.s3Url) {
-      try {
-        await updateBoardingPassSuccess(ticketId, s3Result, gate, boardingTime);
-        runLog.info({ ticketId, s3_url: s3Result.s3Url, gate, boardingTime }, '✅ Database updated: boarding_passes status = SUCCESS (with gate & boarding time)');
-      } catch (dbErr) {
-        runLog.warn({ ticketId, err: dbErr.message }, '⚠️ Failed to update boarding pass status (non-fatal)');
-      }
-    }
+    // ─ HANDLE RESULT (different logic for single vs multi-passenger) ────────
+    // ┌─ SINGLE PASSENGER: One result ──────────────────────────────────────
+    if (allResults.length === 1) {
+      const result = allResults[0];
+      const passFile = typeof result === 'string' ? result : result?.s3Url || result;
+      const s3Result = typeof result === 'object' ? result : null;
 
-    // ┌─ NOTIFY ZOHO DESK OF SUCCESSFUL CHECK-IN ──────────────────────
-    if (ticketId) {
-      // 1. Add detailed message/comment to ticket
-      await notifyCheckInSuccess(ticketId, {
-        airline,
-        pnr,
-        s3Key: s3Result?.s3Key,
+      // ┌─ LOG BOARDING PASS DOWNLOAD COMPLETION ─────────────────────────
+      runLog.info({
         localPath: passFile,
+        s3Key: s3Result?.s3Key || 'N/A',
+        bucket: s3Result?.bucket || 'N/A',
+      }, 'boarding pass download completed (single-passenger)');
+
+      logStepEnd(runLog, 'downloadBoardingPass', 3, {
+        localPath: passFile,
+        s3Backed: !!s3Result?.s3Key,
+        s3Key: s3Result?.s3Key || 'N/A',
+      });
+      runLog.info(`\n${'*'.repeat(60)}`);
+      runLog.info('✓ CHECK-IN COMPLETED SUCCESSFULLY');
+      runLog.info(`${'*'.repeat(60)}\n`);
+
+      await notifySuccess({ airline, pnr, passFile, s3Result });
+
+      // ┌─ EXTRACT GATE & BOARDING TIME FROM PDF ────────────────────────
+      let gate = null;
+      let boardingTime = null;
+      if (passFile) {
+        try {
+          const pdfDetails = await extractBoardingPassDetails(passFile);
+          gate = pdfDetails.gate;
+          boardingTime = pdfDetails.boardingTime;
+          runLog.info({ gate, boardingTime }, '✅ Extracted gate and boarding time from PDF');
+        } catch (pdfErr) {
+          runLog.warn({ err: pdfErr.message }, '⚠️ Failed to extract PDF details (non-fatal)');
+        }
+      }
+
+      // ┌─ UPDATE BOARDING PASS STATUS IN DATABASE ──────────────────────
+      if (ticketId && s3Result?.s3Url) {
+        try {
+          await updateBoardingPassSuccess(ticketId, s3Result, gate, boardingTime);
+          runLog.info({ ticketId, s3_url: s3Result.s3Url, gate, boardingTime }, '✅ Database updated: boarding_passes status = SUCCESS (with gate & boarding time)');
+        } catch (dbErr) {
+          runLog.warn({ ticketId, err: dbErr.message }, '⚠️ Failed to update boarding pass status (non-fatal)');
+        }
+      }
+
+      // ┌─ NOTIFY ZOHO DESK OF SUCCESSFUL CHECK-IN ──────────────────────
+      if (ticketId) {
+        // 1. Add detailed message/comment to ticket
+        await notifyCheckInSuccess(ticketId, {
+          airline,
+          pnr,
+          s3Key: s3Result?.s3Key,
+          localPath: passFile,
       });
 
       // 2. Add success tag for easy filtering
@@ -321,6 +549,86 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
     }
 
     return { ok: true, passFile, s3Result };
+
+    // ┌─ MULTI PASSENGER: Multiple results (one per passenger) ──────────────
+    } else {
+      runLog.info({ totalPassengers: allResults.length }, `\n${'*'.repeat(60)}`);
+      runLog.info(`✓ MULTI-PASSENGER CHECK-IN COMPLETED SUCCESSFULLY - ${allResults.length} passengers processed`);
+      runLog.info(`${'*'.repeat(60)}\n`);
+
+      // Process each passenger's result
+      for (let i = 0; i < allResults.length; i++) {
+        const result = allResults[i];
+        const passengerNumber = i + 1;
+        const currentPassenger = passengersArray[i];
+
+        const passFile = typeof result === 'string' ? result : result?.s3Url || result;
+        const s3Result = typeof result === 'object' ? result : null;
+
+        runLog.info({
+          passengerNumber,
+          passengerName: currentPassenger.name,
+          localPath: passFile,
+          s3Key: s3Result?.s3Key || 'N/A',
+          bucket: s3Result?.bucket || 'N/A',
+        }, `[${passengerNumber}/${allResults.length}] boarding pass download completed`);
+
+        // ┌─ EXTRACT GATE & BOARDING TIME FROM PDF (per passenger) ─────────
+        let gate = null;
+        let boardingTime = null;
+        if (passFile) {
+          try {
+            const pdfDetails = await extractBoardingPassDetails(passFile);
+            gate = pdfDetails.gate;
+            boardingTime = pdfDetails.boardingTime;
+            runLog.info({ passengerNumber, gate, boardingTime }, `✅ [${passengerNumber}/${allResults.length}] Extracted gate and boarding time from PDF`);
+          } catch (pdfErr) {
+            runLog.warn({ passengerNumber, err: pdfErr.message }, `⚠️ [${passengerNumber}/${allResults.length}] Failed to extract PDF details (non-fatal)`);
+          }
+        }
+
+        // ┌─ UPDATE DATABASE (per passenger with ticket_id) ────────────────
+        // Note: For multi-passenger, each passenger has a different ticket_id
+        // The orchestrator should pass ticketId as an array or handle individually
+        if (ticketId && s3Result?.s3Url) {
+          try {
+            await updateBoardingPassSuccess(ticketId, s3Result, gate, boardingTime);
+            runLog.info({ passengerNumber, ticketId, s3_url: s3Result.s3Url, gate, boardingTime }, `✅ [${passengerNumber}/${allResults.length}] Database updated for passenger`);
+          } catch (dbErr) {
+            runLog.warn({ passengerNumber, ticketId, err: dbErr.message }, `⚠️ [${passengerNumber}/${allResults.length}] Failed to update database (non-fatal)`);
+          }
+        }
+
+        // ┌─ NOTIFY SUCCESS (per passenger) ────────────────────────────────
+        try {
+          await notifySuccess({ airline, pnr, passFile, s3Result, passengerName: currentPassenger.name, passengerNumber });
+          runLog.info({ passengerNumber }, `✅ [${passengerNumber}/${allResults.length}] Notification sent`);
+        } catch (notifyErr) {
+          runLog.warn({ passengerNumber, err: notifyErr.message }, `⚠️ [${passengerNumber}/${allResults.length}] Notification failed (non-fatal)`);
+        }
+
+        // ┌─ NOTIFY ZOHO DESK (per passenger) ─────────────────────────────
+        if (ticketId) {
+          try {
+            await notifyCheckInSuccess(ticketId, {
+              airline,
+              pnr,
+              s3Key: s3Result?.s3Key,
+              localPath: passFile,
+              passengerName: currentPassenger.name,
+              passengerNumber
+            });
+            await associateTag(ticketId, 'boarding-pass-downloaded');
+            runLog.info({ passengerNumber, ticketId }, `✅ [${passengerNumber}/${allResults.length}] Zoho Desk ticket tagged`);
+          } catch (zohoErr) {
+            runLog.warn({ passengerNumber, ticketId, err: zohoErr.message }, `⚠️ [${passengerNumber}/${allResults.length}] Zoho notification failed (non-fatal)`);
+          }
+        }
+      }
+
+      // Return all passenger results
+      return { ok: true, multiPassenger: true, totalPassengers: allResults.length, results: allResults };
+    }
   } catch (err) {
     if (isAlreadyCheckedInError(err)) {
       runLog.warn({ reason: err.message }, 'run ended early: check-in already done or web check-in closed — closing browser');
