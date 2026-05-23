@@ -129,15 +129,16 @@ function parseArgs() {
   console.log();
 
   // ┌─ BUILD ORCHESTRATOR ARGUMENTS ─────────────────────────────────────
+  console.log('[DEBUG] Booking data:', { pnr: booking.pnr, is_onward_journey: booking.is_onward_journey });
   const orchArgs = {
     airline: booking.airline.toLowerCase(),
     pnr: booking.pnr,
     lastName: booking.lastName,
-    isGoingJourney: booking.flight?.is_onward_journey !== false,
-    isReturnJourney: false,
+    is_onward_journey: booking.is_onward_journey !== undefined ? booking.is_onward_journey : true,
     // Override with any CLI args passed
     ...args
   };
+  console.log('[DEBUG] Final orchArgs:', { pnr: orchArgs.pnr, is_onward_journey: orchArgs.is_onward_journey });
 
   // ┌─ ADD PASSENGERS TO ARGUMENTS ──────────────────────────────────────
   // Format: passenger, passenger2, passenger3, etc.
@@ -168,10 +169,15 @@ function parseArgs() {
   });
 
   console.log(`\n${'='.repeat(70)}\n`);
-  console.log('Parse boolean flags');
-  if (orchArgs.isGoingJourney !== undefined) orchArgs.isGoingJourney = orchArgs.isGoingJourney !== 'false';
-  if (orchArgs.isReturnJourney !== undefined) orchArgs.isReturnJourney = orchArgs.isReturnJourney !== 'false';
+  // ┌─ PARSE BOOLEAN FLAG (only convert string 'false' to boolean false) ───────
+  // │ If already a boolean, keep it as-is
+  // │ If a string, convert 'false' → false, everything else → true
+  // │ Default: true (going journey)
+  if (orchArgs.is_onward_journey !== undefined && typeof orchArgs.is_onward_journey === 'string') {
+    orchArgs.is_onward_journey = orchArgs.is_onward_journey !== 'false';
+  }
 
+  console.log('[DEBUG] Final orchArgs (AFTER parsing):', { pnr: orchArgs.pnr, is_onward_journey: orchArgs.is_onward_journey, journey: orchArgs.is_onward_journey ? 'going' : 'return' });
   return orchArgs;
 }
 

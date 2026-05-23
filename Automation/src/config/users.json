@@ -1,0 +1,52 @@
+{
+  "users": [
+    {
+      "id": "prakasa-narsimha-two-passengers",
+      "name": "Two Passenger Test (X5QCTY)",
+      "booking_id": "b0000000-0000-0000-0000-000000000012",
+      "bookings": [
+        {
+          "airline": "indigo",
+          "pnr": "X5QCTY",
+          "lastName": "nagendrayelloji1997@gmail.com",
+          "seatPreference": "W",
+          "is_onward_journey": false,
+          "requestor": {
+            "name": "Prakasa Rao Ronanki",
+            "email": "nagendrayelloji1997@gmail.com",
+            "phone": "+919008810554"
+          },
+          "flight": {
+            "airline": "INDIGO",
+            "flight_number": "6E5678",
+            "departure_airport": "HYD",
+            "arrival_airport": "BOM",
+            "departure_time": "2026-05-28T14:00:00.000000",
+            "is_onward_journey": true
+          },
+          "passengers": [
+            {
+              "ticket_id": "44444444-4444-4444-4444-444444444444",
+              "first_name": "Prakasa Rao",
+              "last_name": "Ronanki",
+              "full_name": "Mr. Prakasa Rao Ronanki",
+              "email": "nagendrayelloji1997@gmail.com",
+              "phone": "+919008810554",
+              "date_of_birth": "1990-01-15"
+            },
+            {
+              "ticket_id": "55555555-5555-5555-5555-555555555555",
+              "first_name": "Narsimha Reddy",
+              "last_name": "Aemmireddy",
+              "full_name": "Mr. Narsimhareddy Aemmireddy",
+              "email": "nagendrayelloji1997@gmail.com",
+              "phone": "+919008810554",
+              "date_of_birth": "1992-05-20"
+            }
+          ],
+          "priority": "HIGH"
+        }
+      ]
+    }
+  ]
+}

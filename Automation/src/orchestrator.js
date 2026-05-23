@@ -24,6 +24,12 @@ const isInvalidCredentialsError = (err) => {
   return /error in fetching pnr|pnr.*not found|invalid.*pnr|pnr.*invalid|credentials.*rejected|credentials.*wrong|credentials.*invalid|form submission rejected|form error|invalid.*details|invalid.*booking|email.*not match|last name.*not match|details entered by you are incorrect|details.*incorrect|verify your booking|incorrect.*details|wrong.*pnr|wrong.*booking/.test(msg);
 };
 
+//  Detect skip seat popup (non-retryable - user must select seat or system allocates)
+const isSkipSeatError = (err) => {
+  const msg = (err?.message || '').toLowerCase();
+  return /skip.seat|default.seat.selection/.test(msg);
+};
+
 //  Detect boarding pass not available (retryable - wait for check-in window to open)
 const isBoardingPassNotAvailableError = (err) => {
   const msg = (err?.message || '').toLowerCase();
@@ -90,12 +96,11 @@ function logErrorTrace(runLog, errorType, stage, error, additionalContext = {}) 
 //   - passenger: OPTIONAL - specific passenger to download for (if multiple exist)
 //   - seatPreference: preferred seat type (window, aisle, etc)
 //   - stopAfter: stop execution at specific stage (for debugging)
-//   - isGoingJourney: include outbound flight check-in
-//   - isReturnJourney: include return flight check-in
+//   - is_onward_journey: true=going journey, false=return journey (defaults to true if not passed)
 //   - ticketId: optional ticket ID for Zoho Desk tagging
 //   - _retryCount: internal counter for boarding pass availability retries
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney = true, isReturnJourney = false, mobile, email, ticketId, _retryCount = 0, ...allArgs }) {
+async function runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, is_onward_journey = true, mobile, email, ticketId, _retryCount = 0, ...allArgs }) {
   const MAX_BP_RETRIES = 3;
   if (_retryCount > 0) {
     const runId = makeRunId(airline, pnr);
@@ -104,6 +109,9 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
   }
   const runId = makeRunId(airline, pnr);
   const runLog = createRunLogger(runId);
+
+  // ┌─ DEBUG: Log journey parameter received ─────────────────────────────────
+  runLog.info({ is_onward_journey, airline, pnr }, '[runBooking] RECEIVED journey parameter: is_onward_journey=' + (is_onward_journey ? 'going' : 'return'));
 
   // 🧹 CRITICAL: PRE-AUTOMATION CLEANUP — Kill stale processes, clean temps, check resources
   // This prevents file descriptor exhaustion and frame detach errors
@@ -122,31 +130,78 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
   // │   ...
   // │ ]
   // └────────────────────────────────────────────────────────────────────────
+  // Parse passenger 1 name to extract first_name and last_name, then concatenate back
+  const passenger1FullName = passenger || 'Passenger 1';
+  const passenger1NameParts = passenger1FullName.trim().split(/\s+/);
+  const passenger1LastName = passenger1NameParts.length > 1 ? passenger1NameParts[passenger1NameParts.length - 1] : '';
+  const passenger1FirstName = passenger1NameParts.slice(0, -1).join(' ');
+  const passenger1ConcatenatedName = passenger1FirstName && passenger1LastName
+    ? `${passenger1FirstName} ${passenger1LastName}`
+    : passenger1FullName;
+
   const passengersArray = [{
-    name: passenger || 'Passenger 1',  // Use provided name or default
+    name: passenger1ConcatenatedName,
+    first_name: passenger1FirstName || passenger1FullName,
+    last_name: passenger1LastName,
     mobile,
     email
   }];
 
   // Extract all additional passenger data (passenger2, mobile2, email2, etc.)
-  for (let i = 2; i <= 10; i++) {  // Support up to 10 passengers
+  // ✅ FIX: Support UNLIMITED passengers (not just 1-10)
+  // Loop until we find a passenger number with missing mobile or email
+  for (let i = 2; ; i++) {
     const passengerName = allArgs[`passenger${i}`];
     const passengerMobile = allArgs[`mobile${i}`];
     const passengerEmail = allArgs[`email${i}`];
 
+    // Stop if BOTH mobile and email are missing (no more passengers)
+    if (!passengerMobile && !passengerEmail) {
+      break;  // Exit loop when we hit the first missing passenger
+    }
+
     // Add passenger if BOTH mobile and email are provided
     if (passengerMobile && passengerEmail) {
+      // Parse name to extract first_name and last_name, then concatenate back
+      const fullName = passengerName || `Passenger ${i}`;
+      const nameParts = fullName.trim().split(/\s+/);
+      const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : '';
+      const firstName = nameParts.slice(0, -1).join(' ');
+      const concatenatedName = firstName && lastName
+        ? `${firstName} ${lastName}`
+        : fullName;
+
       passengersArray.push({
-        name: passengerName || `Passenger ${i}`,  // Use provided name or default
+        name: concatenatedName,
+        first_name: firstName || fullName,
+        last_name: lastName,
         mobile: passengerMobile,
         email: passengerEmail
       });
       runLog.info({
         passengerNumber: i,
-        name: passengerName || `Passenger ${i}`,
+        name: concatenatedName,
+        first_name: firstName || fullName,
+        last_name: lastName,
         mobile: passengerMobile,
         email: passengerEmail
       }, `Additional passenger ${i} data captured`);
+    } else if (passengerMobile && !passengerEmail) {
+      // Warn if mobile exists but email is missing
+      runLog.warn({
+        passengerNumber: i,
+        name: passengerName || `Passenger ${i}`,
+        hasMobile: !!passengerMobile,
+        hasEmail: !!passengerEmail
+      }, `⚠️ Passenger ${i} has mobile but missing email — skipping (both required)`);
+    } else if (!passengerMobile && passengerEmail) {
+      // Warn if email exists but mobile is missing
+      runLog.warn({
+        passengerNumber: i,
+        name: passengerName || `Passenger ${i}`,
+        hasMobile: !!passengerMobile,
+        hasEmail: !!passengerEmail
+      }, `⚠️ Passenger ${i} has email but missing mobile — skipping (both required)`);
     }
   }
 
@@ -236,21 +291,10 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
       logStepStart(runLog, 'checkIn', 2);
       await midAutomationCleanup(runLog);
 
-      let actualIsGoingJourney = isGoingJourney;
-      let actualIsReturnJourney = isReturnJourney;
+      runLog.info({ is_onward_journey }, '[checkIn] Journey parameter: is_onward_journey=' + (is_onward_journey ? 'going' : 'return'));
 
-      if (isGoingJourney === true && isReturnJourney === true) {
-        actualIsGoingJourney = true;
-        actualIsReturnJourney = false;
-        runLog.info('Parameter normalization: both=true → checking GOING journey only');
-      } else if (isGoingJourney === false && isReturnJourney === false) {
-        actualIsGoingJourney = false;
-        actualIsReturnJourney = true;
-        runLog.info('Parameter normalization: both=false → checking RETURN journey only');
-      }
-
-      const checkInResult = await instance.checkIn({ seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passenger, passengersArray, mobile, email, outputDir: outputDir });
-      logStepEnd(runLog, 'checkIn', 2, { seatPreference, isGoingJourney: actualIsGoingJourney, isReturnJourney: actualIsReturnJourney, passengerSelected: !!passenger, totalPassengers: passengersArray.length });
+      const checkInResult = await instance.checkIn({ seatPreference, is_onward_journey, passenger, passengersArray, mobile, email, outputDir: outputDir });
+      logStepEnd(runLog, 'checkIn', 2, { is_onward_journey, journey: is_onward_journey ? 'going' : 'return', passengerSelected: !!passenger, totalPassengers: passengersArray.length });
 
       if (stopAfter === 'checkIn') {
         runLog.info('stopAfter=checkIn — workflow stopped after checkIn stage');
@@ -276,23 +320,13 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
       logStepStart(runLog, 'checkIn', 2);
       await midAutomationCleanup(runLog);
 
-      let actualIsGoingJourney = isGoingJourney;
-      let actualIsReturnJourney = isReturnJourney;
-
-      if (isGoingJourney === true && isReturnJourney === true) {
-        actualIsGoingJourney = true;
-        actualIsReturnJourney = false;
-      } else if (isGoingJourney === false && isReturnJourney === false) {
-        actualIsGoingJourney = false;
-        actualIsReturnJourney = true;
-      }
+      runLog.info({ is_onward_journey }, '[checkIn] Journey parameter: is_onward_journey=' + (is_onward_journey ? 'going' : 'return'));
 
       // Call checkIn ONCE with FULL passengersArray
       // This fills the form once and generates boarding passes for all passengers
       await instance.checkIn({
         seatPreference,
-        isGoingJourney: actualIsGoingJourney,
-        isReturnJourney: actualIsReturnJourney,
+        is_onward_journey,
         passenger: passengersArray[0].name,  // First passenger name (needed to trigger check-in flow)
         passengersArray: passengersArray,  // FULL array - tells _handleCheckInFlow about all passengers
         mobile: passengersArray[0].mobile,  // Use first passenger's contact details for form
@@ -326,6 +360,16 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
         runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `\n🔄 ═══════════════════════════════════════════════════════════`);
         runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `📍 [ITERATION ${passengerNumber}/${passengersArray.length}] Starting download for: ${currentPassenger.name}`);
         runLog.info({ iteration: passengerNumber, totalPassengers: passengersArray.length, passengerName: currentPassenger.name }, `🔄 ═══════════════════════════════════════════════════════════`);
+
+        // ─ SEGMENT CHECK FOR THIS ITERATION (only on view.html) ─
+        const pageUrl = instance.page.url();
+        if (pageUrl && pageUrl.includes('/checkin/view.html') && !is_onward_journey) {
+          try {
+            await instance._clickReturnJourney(instance.page);
+          } catch (err) {
+            // Non-fatal
+          }
+        }
 
         // ─ HUMAN-LIKE DELAY & SCROLL ON VIEW.HTML (before clicking passenger expansion) ─
         if (passengerIndex > 0) {
@@ -665,6 +709,23 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
       return { ok: false, error: err, reason: errorInfo.reason };
     }
 
+    // 🟠 CHECK IF SKIP SEAT POPUP (don't retry, user must select or system allocates)
+    if (isSkipSeatError(err)) {
+      logErrorTrace(runLog, 'SKIP_SEAT_POPUP', stage, err, { pnr, airline });
+      await instance._saveFailureScreenshot(runId).catch(() => {});
+      const errorInfo = tagsForError(err, { stage, airline });
+
+      if (ticketId) {
+        try {
+          await associateTag(ticketId, errorInfo.tags);
+          runLog.info({ ticketId, tags: errorInfo.tags, reason: errorInfo.reason }, '✓ Zoho Desk ticket tagged (skip seat popup)');
+        } catch (tagErr) {
+          runLog.warn({ ticketId, tags: errorInfo.tags, err: tagErr.message }, '✗ Zoho Desk tag association failed (non-fatal)');
+        }
+      }
+      return { ok: false, error: err, reason: errorInfo.reason };
+    }
+
     // 🔵 CHECK IF PASSENGER SELECTION FAILED (retryable - immediate retry)
     if (isPassengerSelectionRetryError(err)) {
       if (_retryCount < MAX_BP_RETRIES) {
@@ -673,7 +734,7 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
         await instance.close().catch(() => {});
         await browser.close().catch(() => {});
         runLog.warn({ passengerRequested: passenger, attempt: _retryCount + 1 }, '🔄 Retrying passenger selection and check-in');
-        return runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney, isReturnJourney, ticketId, _retryCount: _retryCount + 1 });
+        return runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, is_onward_journey, ticketId, _retryCount: _retryCount + 1 });
       } else {
         logErrorTrace(runLog, 'PASSENGER_SELECTION_FAILED', stage, err, { retryCount: _retryCount, maxRetries: MAX_BP_RETRIES, action: 'MAX_RETRIES_EXCEEDED' });
       }
@@ -686,7 +747,7 @@ async function runBooking({ airline, pnr, lastName, passenger, seatPreference, s
         await instance._saveFailureScreenshot(runId).catch(() => {});
         await instance.close().catch(() => {});
         await browser.close().catch(() => {});
-        return runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, isGoingJourney, isReturnJourney, ticketId, _retryCount: _retryCount + 1 });
+        return runBooking({ airline, pnr, lastName, passenger, seatPreference, stopAfter, is_onward_journey, ticketId, _retryCount: _retryCount + 1 });
       } else {
         logErrorTrace(runLog, 'BOARDING_PASS_UNAVAILABLE', stage, err, { retryCount: _retryCount, maxRetries: MAX_BP_RETRIES, action: 'MAX_RETRIES_EXCEEDED' });
       }
