@@ -112,6 +112,18 @@ const ERROR_CATEGORIES = {
     ]
   },
 
+  // Zoho - Default seat selection not done (skip seat popup found)
+  zoho_default_seat_selection_not_done: {
+    tags: ['default_seat_selection_not_done'],
+    reason: 'Skip seat popup found - user has not selected a seat - system will allocate',
+    actionItems: [
+      'User did not select a seat during check-in',
+      'IndiGo system will allocate a seat automatically',
+      'Boarding pass will be sent via email 3 hours before departure',
+      'No manual action required'
+    ]
+  },
+
   // Generic automation error
   automation_error: {
     tags: ['automation_error'],
@@ -127,6 +139,11 @@ const ERROR_CATEGORIES = {
 function tagsForError(err, { stage, airline } = {}) {
   const msg = (err?.message || '').toLowerCase();
   const airlineSuffix = airline ? `_${airline.toLowerCase()}` : '';
+
+  // DEBUG: Log what message we're checking
+  if (msg.includes('skip seat') || msg.includes('zoho')) {
+    console.log('[DEBUG] tagsForError received:', msg.substring(0, 100));
+  }
 
   // Priority 1: Invalid credentials (customer's fault - tag immediately, no retry)
   if (/error in fetching pnr|pnr.*not found|invalid.*pnr|pnr.*invalid|credentials.*rejected|credentials.*wrong|credentials.*invalid|form submission rejected|form error|invalid.*details|invalid.*booking|email.*not match|last name.*not match|details entered by you are incorrect|details.*incorrect|verify your booking|incorrect.*details|wrong.*pnr|wrong.*booking/.test(msg)) {
@@ -168,6 +185,15 @@ function tagsForError(err, { stage, airline } = {}) {
     return {
       ...category,
       tags: category.tags.map(t => t + airlineSuffix)
+    };
+  }
+
+  // Priority 2.7: Skip seat popup (default seat selection not done)
+  if (/skip.seat|default.seat.selection/.test(msg)) {
+    const category = ERROR_CATEGORIES['zoho_default_seat_selection_not_done'];
+    return {
+      ...category,
+      tags: category.tags
     };
   }
 

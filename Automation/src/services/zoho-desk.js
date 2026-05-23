@@ -76,4 +76,15 @@ async function associateTag(ticketId, tagNames) {
   }
 }
 
-module.exports = { associateTag };
+async function notifyCheckInSuccess(ticketId, { airline, pnr, s3Key, localPath, passengerName } = {}) {
+  if (!ticketId) return;
+  try {
+    const tags = [`checkin_success_${airline}`];
+    await associateTag(ticketId, tags);
+    logger.info({ ticketId, tags, pnr }, 'Zoho Desk ticket tagged for check-in success');
+  } catch (err) {
+    logger.warn({ ticketId, err: err.message }, 'Failed to tag check-in success (non-fatal)');
+  }
+}
+
+module.exports = { associateTag, notifyCheckInSuccess };
