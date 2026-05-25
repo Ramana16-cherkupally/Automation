@@ -1,0 +1,49 @@
+{
+  "batchStart": "2026-04-29T08:30:36.850Z",
+  "batchEnd": "2026-04-29T08:36:00.221Z",
+  "totalTime": "5m 23s",
+  "summary": {
+    "SUCCESS": 0,
+    "SKIPPED": 3,
+    "FAILED": 1,
+    "total": 4
+  },
+  "results": [
+    {
+      "#": 1,
+      "User": "Travel Desk (Aarvee)",
+      "Airline": "indigo",
+      "PNR": "TGK47R",
+      "Status": "FAILED",
+      "Time": "1m 10s",
+      "Detail": "IndiGo: \"Error in fetching PNR details\" on https://www."
+    },
+    {
+      "#": 2,
+      "User": "Radhakrishna (Gaja)",
+      "Airline": "indigo",
+      "PNR": "F9YYWZ",
+      "Status": "SKIPPED",
+      "Time": "1m 14s",
+      "Detail": "Web check-in is closed — no boarding passes available"
+    },
+    {
+      "#": 3,
+      "User": "Travel Desk (Kims Hospitals)",
+      "Airline": "indigo",
+      "PNR": "K4U8JI",
+      "Status": "SKIPPED",
+      "Time": "45s",
+      "Detail": "Web check-in is closed — no boarding passes available"
+    },
+    {
+      "#": 4,
+      "User": "Vivek Keni (N-Labs)",
+      "Airline": "indigo",
+      "PNR": "I5B1JV",
+      "Status": "SKIPPED",
+      "Time": "45s",
+      "Detail": "Web check-in is closed — no boarding passes available"
+    }
+  ]
+}

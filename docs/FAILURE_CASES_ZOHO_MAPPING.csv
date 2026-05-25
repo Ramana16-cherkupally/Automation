@@ -1,0 +1,40 @@
+Scenario,Reason,Zoho Tag,Retry Applicable,Max Retries,Action
+Invalid PNR,Customer provided wrong PNR number,invalid_pnr_and_lastname_indigo,No,0,Customer must provide correct PNR
+Invalid Email,Email does not match booking email,invalid_pnr_and_lastname_indigo,No,0,Customer must provide correct email
+Invalid Last Name,Last name does not match booking,invalid_pnr_and_lastname_indigo,No,0,Customer must provide correct last name
+Invalid Booking Details,Form submission rejected by airline,invalid_pnr_and_lastname_indigo,No,0,Verify all booking details are correct
+Web Check-in Window Closed,Too early or too late for check-in (window is 48h-1h before departure),web_checkin_closed_indigo,No,0,Wait until check-in window opens
+Check-in Not Open,Check-in not available for this booking,web_checkin_closed_indigo,No,0,Verify booking is eligible for web check-in
+Already Checked In,Passenger or system already completed check-in,already_checked_in_indigo,No,0,No action needed - boarding pass exists
+Boarding Pass Already Generated,Check-in done previously - pass already exists,already_checked_in_indigo,No,0,Download from existing pass
+Return Journey Not Available,Return segment already checked in,already_checked_in_indigo,No,0,Only outbound flight available
+Download Button Not Found,Button missing/hidden on page after check-in,download_button_not_found_failed_automation_indigo,Yes,3,Retry with browser restart
+View Boarding Pass Button Not Found,Button not appearing on view page,boarding_pass_button_not_available_indigo,Yes,3,Retry with browser restart
+Seat Not Allocated,Check-in button clicked but seat/boarding pass not generating,seat_not_allocated_indigo,Yes,3,Retry entire check-in flow
+Boarding Pass Not Visible,Check-in done but boarding pass not showing on page,web_checkin_closed_indigo,Yes,3,Retry check-in flow
+Page Content Blank,Page becomes blank/unresponsive during automation,ui_blank_failed_automation_indigo,Yes,3,Retry with browser restart
+JavaScript Crashed,Page JS error or state corruption,ui_blank_failed_automation_indigo,Yes,3,Retry with browser restart
+Network Timeout,Internet dropped or airline server timeout,network_error_indigo,Yes,3,Retry operation
+Connection Lost,Browser lost connection to airline website,network_error_indigo,Yes,3,Retry operation
+Passenger Not Found,Can't find specific passenger in multi-passenger mode,checkin_error_indigo,Yes,3,Retry with fallback logic
+Passenger Selection Failed,Click on passenger row didn't work,checkin_error_indigo,Yes,3,Retry with fallback
+Passenger Expansion Failed,Passenger accordion/expansion didn't open,checkin_error_indigo,Yes,3,Retry passenger selection
+No Check-in Button Found,Unable to find any clickable check-in button,unable_to_proceed_checkin_indigo,No,0,Booking not eligible for web check-in
+No View Boarding Pass Button,No button found to view boarding pass,unable_to_proceed_checkin_indigo,No,0,Booking not eligible for web check-in
+Page Stuck,No interactive elements on page,unable_to_proceed_checkin_indigo,No,0,Manual check-in required
+Frame Detached,Browser frame lost during execution,automation_error_indigo,No,0,Code/browser issue - support review needed
+Browser Crash,Browser instance crashed,automation_error_indigo,No,0,Environment issue - support review needed
+Unexpected Page Redirect,Page navigated to unexpected URL,automation_error_indigo,No,0,Airline flow changed - support review needed
+Resource Exhaustion,System ran out of memory/handles,automation_error_indigo,No,0,System resource issue
+Code Logic Error,Unexpected error in automation code,automation_error_indigo,No,0,Code bug - support review needed
+Dangerous Goods Popup,Popup appeared blocking download button,download_button_not_found_failed_automation_indigo,Yes,3,Retry with popup dismissal logic
+Meal Selection Popup,Popup blocking check-in flow,checkin_error_indigo,Yes,3,Retry with popup handling
+Form Validation Error,Form submission validation failed,checkin_error_indigo,Yes,3,Retry form submission
+Missing Required Field,Form field not found on page,checkin_error_indigo,Yes,3,Retry from clean URL
+Mobile Number Validation,Mobile number format rejected by airline,checkin_error_indigo,Yes,3,Retry with validated format
+Email Validation,Email format rejected by airline,checkin_error_indigo,Yes,3,Retry with validated format
+Passenger Details Form Not Loading,Passenger details page failed to load,checkin_error_indigo,Yes,3,Retry page load
+Seat Selection Page Error,Seat selection page not loading,checkin_error_indigo,Yes,3,Retry from previous step
+Agreement Checkbox Not Found,Agreement checkbox not appearing on page,checkin_error_indigo,Yes,3,Retry with fallback logic
+Next Button Not Found,Navigation Next button not clickable,checkin_error_indigo,Yes,3,Retry with fallback button selector
+Agree and Continue Button Not Found,Final confirmation button not found,checkin_error_indigo,Yes,3,Retry with fallback button selector or flow retry

@@ -1,0 +1,5 @@
+#,User,Airline,PNR,Status,Time,Detail
+1,Travel Desk (Aarvee),indigo,TGK47R,FAILED,1m 10s,"IndiGo: ""Error in fetching PNR details"" on https://www."
+2,Radhakrishna (Gaja),indigo,F9YYWZ,SKIPPED,1m 14s,Web check-in is closed — no boarding passes available
+3,Travel Desk (Kims Hospitals),indigo,K4U8JI,SKIPPED,45s,Web check-in is closed — no boarding passes available
+4,Vivek Keni (N-Labs),indigo,I5B1JV,SKIPPED,45s,Web check-in is closed — no boarding passes available

@@ -1,0 +1,26 @@
+{
+  "indigo": {
+    "name": "IndiGo",
+    "module": "./airlines/indigo",
+    "checkInUrl": "https://www.goindigo.in/web-check-in.html",
+    "checkInOpensHoursBefore": 48
+  },
+  "airindia": {
+    "name": "Air India",
+    "module": "./airlines/airindia",
+    "checkInUrl": "https://www.airindia.com/",
+    "checkInOpensHoursBefore": 48
+  },
+  "spicejet": {
+    "name": "SpiceJet",
+    "module": "./airlines/spicejet",
+    "checkInUrl": "https://www.spicejet.com/",
+    "checkInOpensHoursBefore": 48
+  },
+  "vistara": {
+    "name": "Vistara",
+    "module": "./airlines/vistara",
+    "checkInUrl": "https://www.airvistara.com/in/en/manage-booking/check-in",
+    "checkInOpensHoursBefore": 48
+  }
+}
