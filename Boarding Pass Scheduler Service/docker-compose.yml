@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  scheduler-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: uniglobe-scheduler-service
+    env_file:
+      - .env.dev
+    volumes:
+      - .:/app
+    restart: unless-stopped
+    networks:
+      - orchestrator-network
+      - scheduler-network
+
+networks:
+  orchestrator-network:
+    external: true
+    name: uniglobe_orchestrator-network
+  scheduler-network:
+    name: uniglobe-scheduler-network

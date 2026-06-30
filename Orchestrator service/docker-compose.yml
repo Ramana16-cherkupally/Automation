@@ -1,0 +1,47 @@
+version: '3.8'
+
+services:
+  orchestrator-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+    container_name: uniglobe-orchestrator-service
+    env_file:
+      - .env.dev
+    environment:
+      - ENVIRONMENT=dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - .:/app
+    restart: unless-stopped
+    networks:
+      - uniglobe-network
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: uniglobe-postgres
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=uniglobe
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - uniglobe-network
+
+volumes:
+  pgdata:
+    name: orchestrator-pgdata
+
+networks:
+  uniglobe-network:
+    name: uniglobe_orchestrator-network

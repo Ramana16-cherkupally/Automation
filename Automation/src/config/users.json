@@ -1,0 +1,41 @@
+{
+  "users": [
+    {
+      "id": "rao-cv",
+      "name": "Mr. Rao Cv",
+      "bookingId": "b0000000-0000-0000-0000-000000000102",
+      "bookings": [
+        {
+          "airline": "indigo",
+          "pnr": "WEIRVN",
+          "zohoTicketId": "",
+          "lastName": "vinayak.nayar@manipalgroup.info",
+          "seatPreference": "W",
+          "is_onward_journey": true,
+          "requestor": {
+            "name": "K R Bhargav Savarni",
+            "email": "vinayak.nayar@manipalgroup.info",
+            "phone": "8861304947"
+          },
+          "passengers": [
+            {
+              "firstName": "K R Bhargav",
+              "lastName": "Savarni",
+              "full_name": "K R Bhargav Savarni",
+              "email": "vinayak.nayar@manipalgroup.info",
+              "phone": "8861304947"
+            },
+            {
+              "firstName": "Mr. Sathish Prabhu",
+              "lastName": "G",
+              "full_name": "Mr. Sathish Prabhu G",
+              "email": "vinayak.nayar@manipalgroup.info",
+              "phone": "9902013667"
+            }
+          ],
+          "priority": "MEDIUM"
+        }
+      ]
+    }
+  ]
+}

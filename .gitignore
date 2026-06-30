@@ -1,19 +1,11 @@
-node_modules/
+.vscode
 .env
-.env.local
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.claude
+# Logs and temporary files
 *.log
 logs/
-user-data/
-data/boarding-passes/*
-!data/boarding-passes/.gitkeep
-data/sessions/*
-!data/sessions/.gitkeep
-data/screenshots/*
-!data/screenshots/.gitkeep
-src/config/users.json
-.DS_Store
-.vscode/
-.idea/
-dist/
-build/
-coverage/
+Automation/logs/

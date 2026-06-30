@@ -1,6 +1,0 @@
-#,User,Airline,PNR,Status,Time,Detail
-1,Travel Desk (Aarvee),indigo,TGK47R,SKIPPED,46s,Web check-in is closed — no boarding passes available
-2,Radhakrishna (Gaja),indigo,F9YYWZ,SKIPPED,44s,Web check-in is closed — no boarding passes available
-3,Travel Desk (Kims Hospitals),indigo,K4U8JI,SKIPPED,47s,Web check-in is closed — no boarding passes available
-4,Vivek Keni (N-Labs),indigo,I5B1JV,SKIPPED,43s,Web check-in is closed — no boarding passes available
-5,Arvind (Time4Education),indigo,L8EW2J,FAILED,24s,Attempted to use detached Frame '1DCEC881D9B10A1FB6D188
