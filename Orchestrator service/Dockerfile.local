@@ -1,0 +1,25 @@
+# Development image with hot-reload via watchfiles.
+# Runs alembic migrations on startup, then launches the SQS poller
+# (`python -m app.poller`) which long-polls the inbox queue.
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt requirements-dev.txt tests/requirements-test.txt ./
+RUN pip install --upgrade pip \
+    && pip install -r requirements-dev.txt -r requirements-test.txt
+
+COPY . .
+
+# Run the unit tests as a startup gate: if they fail the container exits before
+# migrations or the poller run, so broken code never starts the service. Tests
+# are pure-logic (no DB/AWS), so they run first — before alembic touches the DB.
+CMD ["bash", "-c", "python -m pytest tests/ -q && alembic upgrade head && WATCHFILES_FORCE_POLLING=true watchfiles --filter python 'python -m app.poller' app"]

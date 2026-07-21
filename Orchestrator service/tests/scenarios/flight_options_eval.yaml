@@ -1,0 +1,818 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Prompt-eval scenarios for the INTENT_PROMPT + FLIGHT_OPTIONS_PROMPT.
+#
+# Each record is fed through the REAL prompts (live Bedrock) by
+# tests/test_prompt_eval.py and asserted on the structured output — intent
+# label(s) and key extracted fields. Adding a case = appending a record here;
+# no code change required.
+#
+# Record schema
+#   id              : stable, unique slug (used as the pytest test id)
+#   description     : one line on what prompt behaviour this guards
+#   reference_date  : the "Today" the FLIGHT_OPTIONS_PROMPT resolves dates
+#                     against — MUST be the CSV "Date Tested", formatted
+#                     "YYYY-MM-DD (Weekday)". Drives "next Monday", "+2 days", etc.
+#   email           : the latest customer turn to classify/extract.
+#   history         : optional prior turns for follow-up scenarios. Each item is
+#                     {role: user|assistant, text: "..."}. An assistant turn's
+#                     text should be the persisted storage wrapper
+#                     ({"classification": ..., "extraction": ...}) so both the
+#                     intent classifier and the entity extractor see prior state.
+#   expect_intents  : the intent label set the classifier must return
+#                     (order-insensitive).
+#   expect          : OPTIONAL field-level assertions on the FLIGHT_OPTIONS
+#                     payload. Only the keys present here are checked (subset
+#                     match); lists are index-aligned. Omit for intent-only cases.
+#   known_downstream_bug : note when the CSV failure is a Trexedia search/filter/
+#                     render issue (NOT extraction) — out of scope for this
+#                     harness, recorded so the gold extraction isn't mistaken for
+#                     "the bug is fixed".
+#   xfail           : OPTIONAL string reason. Marks the case expected-to-fail
+#                     (pytest.mark.xfail, strict=False) for a known model
+#                     limitation/flake — the case still runs and stays visible,
+#                     but a failure does not fail the suite. Remove when fixed.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── FLIGHT_OPTIONS extraction ────────────────────────────────────────────────
+
+- id: rt-perleg-time-windows
+  description: Round trip, morning out / evening back — per-leg departure windows + correct return date
+  reference_date: "2026-06-09 (Tuesday)"
+  email: |
+    Please send us the flight details from
+    Hyderabad to Bengaluru on 18-06-2026 (morning)
+    Bengaluru to Hyderabad on 19-06-2026 (Evening)
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: HYD
+        toCity: BLR
+        depDate: "2026-06-18"
+        arrDate: "2026-06-19"
+        preferences:
+          timeFrom: "06:00"
+          timeTill: "11:59"
+        returnPreferences:
+          timeFrom: "18:00"
+          timeTill: "23:59"
+  known_downstream_bug: >
+    CSV also flags "non-stop flights not displayed" — that is a Trexedia
+    search/filter behaviour downstream of extraction, not asserted here.
+
+- id: relative-dates-next-monday
+  description: Relative date resolution — "next Monday" and "return after two days"
+  reference_date: "2026-06-06 (Saturday)"
+  email: "Share hyd to del next Monday and return after two days"
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: HYD
+        toCity: DEL
+        depDate: "2026-06-08"
+        arrDate: "2026-06-10"
+
+- id: flightno-pin-roundtrip
+  description: Flight numbers pinned from pasted option lines; time windows stay at defaults
+  reference_date: "2026-06-10 (Wednesday)"
+  email: |
+    Dear Team,
+    Please share rates.
+    For Bhubaneswar to Bengaluru (Outbound Flight)
+    Option 4
+    QP 1504 Sun 21-Jun BBI(T1)BLR(T-1) 1950 2205
+    For Bengaluru to Bhubaneswar (Inbound Flight)
+    Option 2
+    6E 411 Tue 23-Jun BLR(T1)BBI(T-1) 1855 2100
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: BBI
+        toCity: BLR
+        depDate: "2026-06-21"
+        arrDate: "2026-06-23"
+        preferences:
+          flightNumber: "QP1504"
+          timeFrom: "00:00"
+          timeTill: "23:59"
+          arrTimeFrom: "00:00"
+          arrTimeTill: "23:59"
+        returnPreferences:
+          flightNumber: "6E411"
+  known_downstream_bug: >
+    CSV flags "extra options shown beyond the pinned flight" — a search/render
+    behaviour, not extraction.
+
+- id: iata-passthrough-multicity
+  description: Multi one-way with IATA pass-through (GAU/IXR stay verbatim) and per-leg pax
+  reference_date: "2026-06-12 (Friday)"
+  email: |
+    Dear Team,
+    Please share the rates as per details with traveller names.
+    Onwards Flight- 6E 771, CCU-BLR; 22nd June
+    Traveller Name- Dipendu Sarkar, Dhrubajyoti Kashyap and Kamal Nath Mahato.
+    Return Flight
+    6E 676 ; BLR-CCU; 23rd June
+    Traveller Name- Dipendu Sarkar
+    6E 6774 ; BLR-GAU; 23rd June
+    Traveller Name- Dhrubajyoti Kashyap
+    6E 221 ; BLR-IXR ; 23rd June
+    Traveller Name- Kamal Nath Mahato.
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 4
+    payloads:
+      - tripType: oneWay
+        fromCity: CCU
+        toCity: BLR
+        depDate: "2026-06-22"
+        noOfAdults: 3
+        preferences:
+          flightNumber: "6E771"
+      - tripType: oneWay
+        fromCity: BLR
+        toCity: CCU
+        depDate: "2026-06-23"
+        noOfAdults: 1
+        preferences:
+          flightNumber: "6E676"
+      - tripType: oneWay
+        fromCity: BLR
+        toCityName: "GAU"
+        toCity: GAU
+        depDate: "2026-06-23"
+        noOfAdults: 1
+        preferences:
+          flightNumber: "6E6774"
+      - tripType: oneWay
+        fromCity: BLR
+        toCityName: "IXR"
+        toCity: IXR
+        depDate: "2026-06-23"
+        noOfAdults: 1
+        preferences:
+          flightNumber: "6E221"
+  known_downstream_bug: >
+    CSV flags a missing BLR-IXR leg in the rendered email — a render/search
+    issue; extraction is expected to emit all four legs.
+
+- id: mirror-availability-table-roundtrip
+  description: Exact two-leg mirror (A→B→A) with no return wording consolidates into one roundTrip; flight numbers pinned per leg
+  reference_date: "2026-06-12 (Friday)"
+  email: |
+    Hi Team
+    Please share current availability for below flights.
+    Air India AI 2819 28-06-2026 Delhi 15:00 Bangalore 17:55 28-06-2026
+    Air India AI 2486 04-07-2026 Bangalore 14:00 Delhi 16:45 04-07-2026
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: DEL
+        toCity: BLR
+        depDate: "2026-06-28"
+        arrDate: "2026-07-04"
+        preferences:
+          flightNumber: "AI2819"
+        returnPreferences:
+          flightNumber: "AI2486"
+
+- id: mirror-sameday-rates-table-roundtrip
+  description: Same-day exact mirror (Hyd→Blr→Hyd) from a rates-request table, no return wording → one roundTrip with depDate == arrDate; flight numbers pinned per leg
+  reference_date: "2026-06-19 (Friday)"
+  email: |
+    Dear Team,
+    Please share the rates as we need to do booking as per details given below.
+    Traveller Name: Mr Sunil Apsingi
+    Mobile : 90000 86565
+    Seat : Aisle Seat
+    Meal : CPML
+    Billing :
+    Avana Medical Devices Pvt Ltd
+
+    Date          Flight       Dep Time   Arr Time
+    Hyd-Blr   11 Jul'26   IX | 2934   06:20      07:55
+    Blr-Hyd   11 Jul'26   6E | 638    18:35      19:45
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: HYD
+        toCity: BLR
+        depDate: "2026-07-11"
+        arrDate: "2026-07-11"
+        noOfAdults: 1
+        preferences:
+          flightNumber: "IX2934"
+        returnPreferences:
+          flightNumber: "6E638"
+
+- id: no-date-fails-asks-customer
+  description: Email with no date at all → depDate is a missing field, result FAILED (asks customer for travel date)
+  reference_date: "2026-06-12 (Friday)"
+  email: "Please share flight options from Chennai to Mumbai."
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: FAILED
+    totalPayloads: 1
+    missingFields:
+      - payloadIndex: 1
+        fields: ["depDate"]
+    payloads:
+      - tripType: oneWay
+        fromCity: MAA
+        toCity: BOM
+        depDate: null
+
+- id: followup-reset-all-flights
+  description: Follow-up "all flights" resets the whole preferences block; cities/date carry forward
+  reference_date: "2026-06-12 (Friday)"
+  history:
+    - role: user
+      text: "Share flight options Hyderabad to Bangalore on 26 June, only Indigo 6E413"
+    - role: assistant
+      text: '{"classification":{"results":[{"intent":"FLIGHT_OPTIONS","tags":["OPTIONS"]}]},"extraction":{"entities":{"FLIGHT_OPTIONS":{"totalPayloads":1,"payloads":[{"payloadIndex":1,"tripType":"oneWay","fromCity":null,"fromCityName":"Hyderabad","toCity":null,"toCityName":"Bangalore","depDate":"2026-06-26","arrDate":null,"preferences":{"timeFrom":"00:00","timeTill":"23:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":null,"stopsMax":null,"preferredAirline":["Indigo"],"flightNumber":"6E413","priceMin":null,"priceMax":null,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":null,"fareClass":"Economy","noOfAdults":1,"noOfChildren":0,"noOfInfant":0}],"missingFields":[],"result":"SUCCESS"}}}}'
+  email: "Can you send me all available flight options?"
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: oneWay
+        fromCity: HYD
+        toCity: BLR
+        depDate: "2026-06-26"
+        preferences:
+          flightNumber: null
+          preferredAirline: null
+          timeFrom: "00:00"
+          timeTill: "23:59"
+          priceTier: "Corporate"
+          sortBy: "price"
+
+- id: followup-all-airlines-ignores-quoted-reply-flightnos
+  description: >
+    Follow-up "share all the available non stop flights instead of indigo, all
+    airline flights" must NOT pin flight numbers scraped from the system's own
+    prior options table quoted back in the email chain. The bare "all flights"
+    intent resets the whole preferences block to defaults, keeping only the
+    restated non-stop constraint: preferredAirline -> null and flightNumber ->
+    null on every leg even though the quoted table shows "IndiGo 6E-398" /
+    "6E-6063", stops 0, and the old leg-3 price cap (priceMax 47000) is dropped.
+    Reproduces trace a2f6a014.
+  reference_date: "2026-06-25 (Thursday)"
+  history:
+    - role: user
+      text: "only indigo for blr-hyd please, can include 1 stop, cost under 47k"
+    - role: assistant
+      text: '{"classification":{"results":[{"intent":"FLIGHT_OPTIONS","tags":["OPTIONS"]}]},"extraction":{"entities":{"FLIGHT_OPTIONS":{"totalPayloads":3,"payloads":[{"payloadIndex":1,"tripType":"oneWay","fromCity":null,"fromCityName":"Ranchi","toCity":null,"toCityName":"Hyderabad","depDate":"2026-06-26","arrDate":null,"preferences":{"timeFrom":"00:00","timeTill":"23:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":0,"stopsMax":null,"preferredAirline":["Indigo"],"flightNumber":null,"priceMin":null,"priceMax":47000,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":null,"fareClass":"Economy","noOfAdults":1,"noOfChildren":0,"noOfInfant":0},{"payloadIndex":2,"tripType":"oneWay","fromCity":null,"fromCityName":"Shirdi","toCity":null,"toCityName":"Hyderabad","depDate":"2026-06-26","arrDate":null,"preferences":{"timeFrom":"00:00","timeTill":"23:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":0,"stopsMax":null,"preferredAirline":["Indigo"],"flightNumber":null,"priceMin":null,"priceMax":47000,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":null,"fareClass":"Economy","noOfAdults":4,"noOfChildren":0,"noOfInfant":0},{"payloadIndex":3,"tripType":"oneWay","fromCity":null,"fromCityName":"Bangalore","toCity":null,"toCityName":"Hyderabad","depDate":"2026-06-26","arrDate":null,"preferences":{"timeFrom":"00:00","timeTill":"23:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":0,"stopsMax":null,"preferredAirline":["Indigo"],"flightNumber":null,"priceMin":null,"priceMax":47000,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":null,"fareClass":"Economy","noOfAdults":3,"noOfChildren":0,"noOfInfant":0}],"missingFields":[],"result":"SUCCESS"}}}}'
+  email: |
+    no I mean share all the available non stop flights instead of indigo. I want all airline flights.
+    On Fri, 26 Jun 2026 at 01:45, Zuna <zuna@zunatravel.zohodesk.in> wrote:
+    Dear P Sharath Chandra,
+    Multi-city itinerary built for your trip: Ranchi (IXR) -> Hyderabad (HYD); Shirdi (SAG) -> Hyderabad (HYD); Bangalore (BLR) -> Hyderabad (HYD).
+    LEG 1 - Fri, 26 Jun 2026 (Ranchi (IXR) -> Hyderabad (HYD))
+    Code  Airline / Flight  Dep -> Arr  Stops  Saver  SME  Corporate
+    L1-A  IndiGo 6E-398  11:40 -> 13:30  Non-stop  8,409  8,627  8,313
+    LEG 2 - Fri, 26 Jun 2026 (Shirdi (SAG) -> Hyderabad (HYD))
+    L2-A  IndiGo 6E-6063  15:40 -> 16:55  Non-stop  42,172  43,044  41,228
+    LEG 3 - Fri, 26 Jun 2026 (Bangalore (BLR) -> Hyderabad (HYD))
+    L3-A  IndiGo 6E-537  10:15 -> 11:30  Non-stop  41,943  43,575  43,236
+    Best regards, SSIT HELPDESK
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 3
+    payloads:
+      - tripType: oneWay
+        fromCity: IXR
+        toCity: HYD
+        depDate: "2026-06-26"
+        preferences:
+          preferredAirline: null
+          flightNumber: null
+          stops: 0
+          priceMax: null
+      - tripType: oneWay
+        fromCity: SAG
+        toCity: HYD
+        depDate: "2026-06-26"
+        preferences:
+          preferredAirline: null
+          flightNumber: null
+          stops: 0
+          priceMax: null
+      - tripType: oneWay
+        fromCity: BLR
+        toCity: HYD
+        depDate: "2026-06-26"
+        preferences:
+          preferredAirline: null
+          flightNumber: null
+          stops: 0
+          priceMax: null
+
+- id: no-date-flightno-fails-asks-customer
+  description: >
+    Flight number pinned but email is completely silent on date → depDate is a
+    missing field with result FAILED, so the customer is asked for the travel
+    date. A missing date is NOT an escalation: it is a field the customer can
+    supply.
+  reference_date: "2026-06-17 (Wednesday)"
+  email: |
+    Dear Team,
+    Please book flight details as per below details.
+
+    Guest Name
+    Sri Harsha Sanku
+    Onward Flight
+    IndiGo 6E 6783
+    Return Flight
+    --
+    Contact Details
+    7780636557
+    Email Id
+    Sriharsha.sanku@gmail.com
+
+    Guest Name
+    Yaksha Sai Padamata
+    Onward Flight
+    IndiGo 6E 6783
+    Return Flight
+    --
+    Contact Details
+    9133929815
+    Email Id
+    Padamatayakshasai@gmail.com
+
+    Onward Journey (Hyderabad → Bengaluru)
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: FAILED
+    totalPayloads: 1
+    missingFields:
+      - payloadIndex: 1
+        fields: ["depDate"]
+    payloads:
+      - tripType: oneWay
+        fromCity: HYD
+        toCity: BLR
+        depDate: null
+        noOfAdults: 2
+        preferences:
+          flightNumber: "6E6783"
+
+- id: issue-pasted-two-options-multitrip
+  description: >
+    First-mail "issue the below ticket" with two pasted options on different
+    routes → first-mail guard downgrades TICKET_ISSUANCE to FLIGHT_OPTIONS (no
+    reissue signal), and the two distinct routes become two oneWay payloads,
+    each pinned by its flight number. Times stay at defaults (flight number
+    alone identifies the pasted flight).
+  reference_date: "2026-06-19 (Friday)"
+  email: |
+    Dear Team,
+    Kindly go ahead and issue the below ticket.
+
+    Option 5
+    20/06/2026
+    Air India
+    2660
+    17:50
+    Chandigarh (IXC)
+    20:30
+    Mumbai (BOM)
+    2
+    2h 40m
+    AIRINDIA CORP FARE
+    INR 15391.0
+    Refundable With Penalty
+
+    Option 2
+    20/06/2026
+    Air India Express
+    1671
+    14:05
+    Mangalore (IXE)
+    15:50
+    Mumbai (BOM)
+    2
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 2
+    payloads:
+      - tripType: oneWay
+        fromCity: IXC
+        toCity: BOM
+        depDate: "2026-06-20"
+        preferences:
+          flightNumber: "AI2660"
+          timeFrom: "00:00"
+          timeTill: "23:59"
+          arrTimeFrom: "00:00"
+          arrTimeTill: "23:59"
+      - tripType: oneWay
+        fromCity: IXE
+        toCity: BOM
+        depDate: "2026-06-20"
+        preferences:
+          flightNumber: "IX1671"
+          timeFrom: "00:00"
+          timeTill: "23:59"
+          arrTimeFrom: "00:00"
+          arrTimeTill: "23:59"
+
+- id: past-date-roundtrip-flags-outbound
+  description: >
+    Two mirrored legs a year apart consolidate into one roundTrip; the system's
+    post-extraction date check flags the past outbound date in dateErrors (the
+    return leg, still in the future, is left alone).
+  reference_date: "2026-06-22 (Monday)"
+  email: |
+    Dear Team,
+    Chennai to Hyderabad on Saturday 20-06-2026 Morning
+    Hyderabad to Chennai Monday Morning 22-06-2027
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: MAA
+        toCity: HYD
+        depDate: "2026-06-20"
+        arrDate: "2027-06-22"
+    dateErrors:
+      - leg: outbound
+        rejectedDate: "2026-06-20"
+        route: "Chennai → Hyderabad"
+
+- id: followup-revise-rejected-outbound-date
+  description: >
+    Follow-up to a rejected past outbound date. The prior turn carries
+    dateErrors naming the outbound leg; the customer replies with just a new
+    date (no leg named). Per Section 6H the LLM maps it to depDate (outbound)
+    and leaves the future return date untouched.
+  reference_date: "2026-07-01 (Wednesday)"
+  history:
+    - role: user
+      text: |
+        Dear Team,
+        Chennai to Hyderabad on Saturday 20-06-2026 Morning
+        Hyderabad to Chennai Monday Morning 22-06-2027
+    - role: assistant
+      text: '{"classification":{"results":[{"intent":"FLIGHT_OPTIONS","tags":["OPTIONS"]}]},"extraction":{"entities":{"FLIGHT_OPTIONS":{"totalPayloads":1,"payloads":[{"payloadIndex":1,"tripType":"roundTrip","fromCity":"MAA","fromCityName":"Chennai","toCity":"HYD","toCityName":"Hyderabad","depDate":"2026-06-20","arrDate":"2027-06-22","preferences":{"timeFrom":"06:00","timeTill":"11:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":null,"stopsMax":null,"preferredAirline":null,"flightNumber":null,"priceMin":null,"priceMax":null,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":null,"fareClass":"Economy","noOfAdults":1,"noOfChildren":0,"noOfInfant":0,"pastDateLegs":["outbound"],"isInternational":false,"iataConfidence":"high"}],"missingFields":[],"result":"SUCCESS","dateErrors":[{"payloadIndex":1,"leg":"outbound","rejectedDate":"2026-06-20","route":"Chennai → Hyderabad","message":"The outbound travel date 2026-06-20 for Chennai → Hyderabad has already passed. Reply with a revised outbound travel date so we can fetch options for this leg."}]}}}}'
+  email: "Apologies, that date has already passed — please use 20th July 2026 instead."
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: MAA
+        toCity: HYD
+        depDate: "2026-07-20"
+        arrDate: "2027-06-22"
+
+- id: followup-next-weekday-resolves-forward
+  description: >
+    Follow-up to a rejected past-date round trip where the customer replies with
+    a relative weekday ("next friday"). Today is Mon 2026-06-22, so "next friday"
+    is the NEAREST Friday STRICTLY AFTER today → 2026-06-26. Guards the bug in
+    trace 1aae66c6 (TC037): nova-2-lite resolved "next friday" BACKWARD to the
+    previous Friday 2026-06-12 (already past), so the system re-rejected it as a
+    past date. The original was a same-day round trip, so the new date applies to
+    both legs (depDate == arrDate == 2026-06-26).
+  reference_date: "2026-06-22 (Monday)"
+  history:
+    - role: user
+      text: |
+        Dear Team,
+        Kindly book flight tickets as per below shared details. Share the flight options accordingly.
+        Guest Name
+        Kaushik Pathak
+        Onward Flight
+        NCR to Hyd (9th April) early morning flight
+        Return Flight
+        Hyd to NCR (9th April)
+    - role: assistant
+      text: '{"classification":{"results":[{"intent":"FLIGHT_OPTIONS","tags":["DOM-OPTIONS","DOM-FLIGHT-FARE"]}]},"extraction":{"entities":{"FLIGHT_OPTIONS":{"totalPayloads":1,"payloads":[{"payloadIndex":1,"tripType":"roundTrip","fromCity":"NCR","fromCityName":"NCR","toCity":"HYD","toCityName":"Hyd","depDate":"2026-04-09","arrDate":"2026-04-09","preferences":{"timeFrom":"06:00","timeTill":"11:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":null,"stopsMax":null,"preferredAirline":null,"flightNumber":null,"priceMin":null,"priceMax":null,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":null,"fareClass":"Economy","noOfAdults":1,"noOfChildren":0,"noOfInfant":0,"pastDateLegs":["outbound","return"],"isInternational":false,"iataConfidence":"high"}],"missingFields":[],"result":"SUCCESS","dateErrors":[{"payloadIndex":1,"leg":"outbound","rejectedDate":"2026-04-09","route":"NCR → Hyd","message":"The outbound travel date 2026-04-09 for NCR → Hyd has already passed. Reply with a revised outbound travel date so we can fetch options for this leg."},{"payloadIndex":1,"leg":"return","rejectedDate":"2026-04-09","route":"Hyd → NCR","message":"The return travel date 2026-04-09 for Hyd → NCR has already passed. Reply with a revised return travel date so we can fetch options for this leg."}]}}}}'
+  email: "how about for next friday?"
+  xfail: >
+    nova-2-lite intermittently resolves "next friday" BACKWARD to the previous
+    Friday (2026-06-12, already past) — the TC037 model limitation this case
+    documents. Kept as xfail (non-strict) so the known flake doesn't fail the
+    suite; revisit if the extractor model is upgraded.
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        depDate: "2026-06-26"
+        arrDate: "2026-06-26"
+
+- id: pasted-options-plus-appended-request
+  description: >
+    Two pasted flight options PLUS an appended "share the details for ... <route>
+    <date>" request buried in passenger metadata → 3 payloads. Guards the leg the
+    extractor was dropping in trace a8973383 (TC031).
+  reference_date: "2026-06-22 (Monday)"
+  email: |
+    Dear Team,
+    Option 5
+    25/06/2026
+    Air India
+    2660
+    17:50
+    Chandigarh (IXC)
+    20:30
+    Mumbai (BOM)
+    2
+    2h 40m
+    AIRINDIA CORP FARE
+    INR 15391.0
+    Refundable With Penalty
+    Option 2
+    25/06/2026
+    Air India Express
+    1671
+    14:05
+    Mangalore (IXE)
+    15:50
+    Mumbai (BOM)
+    2
+    1h 45m
+    SSIT CORP
+    INR 8495.0
+    Refundable
+    And share the details for
+    705812
+    Mohammad Asfaque Sayeed
+    OSA
+    frzsayeed533@gmail.com
+    8658689982
+    JTA
+    Hyderabad  to Mumbai
+    25th June 2026
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 3
+    payloads:
+      - tripType: oneWay
+        fromCity: IXC
+        toCity: BOM
+        depDate: "2026-06-25"
+        preferences:
+          flightNumber: "AI2660"
+      - tripType: oneWay
+        fromCity: IXE
+        toCity: BOM
+        depDate: "2026-06-25"
+        preferences:
+          flightNumber: "IX1671"
+      - tripType: oneWay
+        fromCity: HYD
+        toCity: BOM
+        depDate: "2026-06-25"
+        noOfAdults: 1
+
+- id: no-route-only-signature-city-fails-asks-customer
+  description: >
+    Booking-form email with dates, airline and passenger but NO route stated. The
+    only city ("Hyderabad") appears solely in the sender's signature/address, so
+    fromCityName and toCityName are missing fields → result FAILED (asks the
+    customer for departure and destination cities). Guards trace bf9e5a67 (TC048):
+    nova-2-lite hallucinated HYD→BLR — pulling "Hyderabad" from the footer address
+    and inventing "Bengaluru" — and sent options for a route the customer never
+    requested. A missing route is NOT an escalation: it is fields the customer can
+    supply. The Indigo preference IS stated and must be captured.
+  reference_date: "2026-06-22 (Monday)"
+  email: |
+    Dear Team,
+    Employment Entity
+    Skretting Aquaculture
+    GST No
+    24AAQCA8055J1ZA
+    Employee / Guest Name
+    Babu Pasala
+    Department & Purpose of Travel
+    India Supply Chain – SK Factory Visit
+    Mobile no
+    9100544292
+    For Air Ticket:
+    Date of Request
+    15-Jun-26
+    Date of Journey
+    24-Jun-26
+    Onward Journey Date
+    24-Jun-26
+    Meal Veg or N Veg
+    Veg & Non-veg
+    Onward Journey Time
+    Accordingly, to Flight timings
+    Return Journey Date
+    27-Jun-26
+    Return Journey Time
+    13:00
+    Meal Veg or N Veg
+    Veg & Non-veg
+    Airlines if any preference
+    Indigo
+    Thanks & Regards,
+    M. Rekha
+    Email. Rekha.Zuna.ai
+    Web. www.zuna.ai
+    Address. (Second) Floor, Corporate Park in Plot 31 & 32
+    Survey no.70 & 71, Capital Park Road, Silicon Valley, Madhapur,
+    Hyderabad, Telangana 500081
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: FAILED
+    totalPayloads: 1
+    missingFields:
+      - payloadIndex: 1
+    payloads:
+      - tripType: roundTrip
+        fromCityName: null
+        toCityName: null
+        depDate: "2026-06-24"
+        arrDate: "2026-06-27"
+        noOfAdults: 1
+        preferences:
+          preferredAirline: ["Indigo"]
+
+- id: followup-supply-route-carries-dates
+  description: >
+    TC048 #2 follow-up. Turn 1 was the no-route booking form above: the bot
+    captured dates/roundTrip/Indigo/return-window but asked for the cities. The
+    customer now replies with ONLY the route ("hyd to thirupathi"). nova-2-lite
+    re-extracts a bare oneWay and drops the dates + trip type + Indigo, but the
+    deterministic carry-forward backstop restores them from the prior turn and
+    "thirupathi" resolves to TIR via the loosened fuzzy cutoff → result SUCCESS.
+  reference_date: "2026-06-22 (Monday)"
+  history:
+    - role: user
+      text: |
+        Dear Team,
+        Employee / Guest Name: Babu Pasala
+        Date of Journey: 24-Jun-26
+        Return Journey Date: 27-Jun-26
+        Return Journey Time: 13:00
+        Airlines if any preference: Indigo
+        Address. Madhapur, Hyderabad, Telangana 500081
+    - role: assistant
+      text: '{"classification":{"results":[{"intent":"FLIGHT_OPTIONS","tags":["OPTIONS"]}]},"extraction":{"entities":{"FLIGHT_OPTIONS":{"totalPayloads":1,"payloads":[{"payloadIndex":1,"tripType":"roundTrip","fromCity":null,"fromCityName":null,"fromCountry":null,"toCity":null,"toCityName":null,"toCountry":null,"depDate":"2026-06-24","arrDate":"2026-06-27","preferences":{"timeFrom":"00:00","timeTill":"23:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":null,"stopsMax":null,"preferredAirline":["Indigo"],"flightNumber":null,"priceMin":null,"priceMax":null,"priceTier":"Corporate","sortBy":"price"},"returnPreferences":{"timeFrom":"13:00","timeTill":"23:59","arrTimeFrom":"00:00","arrTimeTill":"23:59","durationMin":null,"durationMax":null,"stops":null,"stopsMax":null,"preferredAirline":null,"flightNumber":null,"priceMin":null,"priceMax":null,"priceTier":"Corporate","sortBy":"price"},"fareClass":"Economy","noOfAdults":1,"noOfChildren":0,"noOfInfant":0}],"missingFields":[{"payloadIndex":1,"fields":["fromCityName","toCityName"]}],"result":"FAILED"}}}}'
+  email: "hyd to thirupathi"
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: HYD
+        toCity: TIR
+        depDate: "2026-06-24"
+        arrDate: "2026-06-27"
+        preferences:
+          preferredAirline: ["Indigo"]
+
+- id: numeric-date-day-first-consistency
+  description: >
+    Ambiguous numeric dates (06/07, 09/07) are read DAY-FIRST and consistently —
+    6 Jul / 9 Jul, NOT 07 Jun (MM/DD) which would falsely flag the outbound as a
+    past date. Same-route mirror folds into one roundTrip.
+  reference_date: "2026-06-23 (Tuesday)"
+  email: |
+    Dear Team,
+    Kindly book tkts
+    Mr. Tiji Mammen Varghese
+    Mr.Sudarshan Jawale
+    Mr. Mahesh Sable
+    Mr.Narendra .G
+    Ms. Angel Monica.D (female)
+    06/07 from Hyderabad - Mangalore by 6E 7103. Dep 18:35hrs (Rs 7853/-)
+    09/07 from Mangalore - Hyderabad by 6E 7241.
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 1
+    payloads:
+      - tripType: roundTrip
+        fromCity: HYD
+        toCity: IXE
+        depDate: "2026-07-06"
+        arrDate: "2026-07-09"
+
+- id: open-jaw-not-roundtrip
+  description: Open-jaw (MAA→TRZ then IXM→MAA shares only MAA) must NOT collapse to a roundTrip
+  reference_date: "2026-06-22 (Monday)"
+  email: |
+    Dear Team, please share rates.
+    22/7/26 Chennai to trichy
+    23/7/26 Madurai to chennai
+    6E 7298 Wed 22-Jul MAA(T4)TRZ 0710 0810
+    6E 7684 Thu 23-Jul IXM(T1)MAA(T-1) 1610 1715
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    payloads:
+      - tripType: oneWay
+        fromCity: MAA
+        toCity: TRZ
+        depDate: "2026-07-22"
+        preferences:
+          flightNumber: "6E7298"
+      - tripType: oneWay
+        fromCity: IXM
+        toCity: MAA
+        depDate: "2026-07-23"
+        preferences:
+          flightNumber: "6E7684"
+
+- id: body-date-overrides-attachment-travel-date
+  description: >
+    The body explicitly says "use travel date as tomorrow for all the passengers"
+    while the attached table carries a past Travel Date column (15/04/2026) on
+    every row. The body directive overrides the attachment's date column, so every
+    payload's depDate is tomorrow (ref 2026-06-25 → 2026-06-26) and all three legs
+    succeed with no past-date rejection. Guards trace 18dae1ac, where the extractor
+    copied 15/04/2026 from the table and the system rejected all legs as past.
+  xfail: >
+    nova-2-lite anchors on the attachment's Travel Date column and ignores the body
+    directive (even mis-bases "tomorrow" on the table's 15/04 → 16/04). The
+    "MAIL BODY HAS PRIORITY OVER ATTACHMENT / OCR DATA" prompt rule states the
+    intended behavior; honoring it reliably needs a more capable extractor model.
+  reference_date: "2026-06-25 (Thursday)"
+  email: |
+    Dear team
+    please provide the flight options for below pax. you can use travel date as tomorrow for all the passengers.
+    Thanks
+
+    [Attachment: image.png]
+    Details for Flight ticket booking/Distributor Visit HYD.
+    Please book flight tickets for the following in Corp. Fares.
+
+    | S. No. | STATE | PASSENGER NAME | Contact Number | Email ID | ONWARD | TRAVEL DATE | Flight Details |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | 1 | JHARKHAND | ANIL KUMAR | 9393875236 | a@ggg.com | Ranchi to Hyderabad | 15/04/2026 | INDIGO 6E 398 |
+    | 2 | Maharashtra | Anuj Arun Zoting | 8285635241 | b@ggg.com | Shirdi to Hyderabad | 15/04/2026 | INDIGO 6E 6063 |
+    | 3 | Maharashtra | Yogesh Madhav Hase | 8285635241 | c@ggg.com | Shirdi to Hyderabad | 15/04/2026 | INDIGO 6E 6063 |
+    | 4 | Maharashtra | Ashok Eknath Wakchaure | 8285635241 | d@ggg.com | Shirdi to Hyderabad | 15/04/2026 | INDIGO 6E 6063 |
+    | 5 | Maharashtra | Dnyaneshwar Dhondiba Ghuge | 8285635241 | e@ggg.com | Shirdi to Hyderabad | 15/04/2026 | INDIGO 6E 6063 |
+    | 6 | Maharashtra | Ashok Vaman Bhadane | 8285635241 | f@ggg.com | Jalgaon to Hyderabad | 15/04/2026 | FLY91 |
+    | 7 | Maharashtra | Harshvardhan Rvrndra Paradke | 8285635241 | g@ggg.com | Jalgaon to Hyderabad | 15/04/2026 | FLY91 |
+    | 8 | Maharashtra | Rajendra Chhagan Patil | 8285635241 | h@ggg.com | Jalgaon to Hyderabad | 15/04/2026 | FLY91 |
+  expect_intents: [FLIGHT_OPTIONS]
+  expect:
+    result: SUCCESS
+    totalPayloads: 3
+    payloads:
+      - fromCity: IXR
+        toCity: HYD
+        depDate: "2026-06-26"
+        noOfAdults: 1
+      - fromCity: SAG
+        toCity: HYD
+        depDate: "2026-06-26"
+        noOfAdults: 4
+      - fromCity: JLG
+        toCity: HYD
+        depDate: "2026-06-26"
+        noOfAdults: 3
+    dateErrors: []
+
+# ── INTENT classification (intent-only assertions) ───────────────────────────
+
+- id: intent-status-inquiry-oos
+  description: Status inquiry (is my ticket booked) maps to OUT_OF_SCOPE, not TICKET_ISSUANCE
+  reference_date: "2026-06-12 (Friday)"
+  email: "Please confirm if my ticket is booked"
+  expect_intents: [OUT_OF_SCOPE]
+
+- id: intent-confirm-no-context-failure
+  description: Confirmation phrase with no prior options/fare anywhere → CLASSIFICATION_FAILURE
+  reference_date: "2026-06-12 (Friday)"
+  email: "Yes, confirm"
+  expect_intents: [CLASSIFICATION_FAILURE]
+
+- id: intent-booking-request-is-flight-options
+  description: A booking request (even with a flight number) classifies as FLIGHT_OPTIONS (fare shown first)
+  reference_date: "2026-06-12 (Friday)"
+  email: "Book Indigo 6E123 from Mumbai to Delhi on 20 June"
+  expect_intents: [FLIGHT_OPTIONS]

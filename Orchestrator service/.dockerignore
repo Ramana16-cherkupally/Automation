@@ -1,0 +1,28 @@
+# Secrets — config must come from ECS task definition env vars, not files.
+.env
+.env.*
+!.env.example
+
+# Local dev / VCS
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Editor / OS
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Repo-level dev artifacts
+docker-compose.yml
+Dockerfile.dev
+TODO.md

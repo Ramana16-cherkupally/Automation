@@ -1,0 +1,191 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# OCR-eval cases for inbound attachment text extraction.
+#
+# Each record names a case FOLDER under tests/scenarios/ocr_documents/<id>/.
+# Drop the sample document(s) into that folder; the harness auto-discovers them
+# and runs each through the real extract_attachment_text dispatcher — Textract
+# for images, native parsers for PDF/Office. MULTIPLE files in one folder are all
+# extracted and concatenated (mirroring how the live pipeline folds several
+# attachments from one email), so `expect` may span images. The combined text is
+# then checked for the strings that MUST (and must not) appear.
+# tests/test_ocr_eval.py runs every record.
+#
+# Image cases make live AWS Textract calls, so the suite is gated behind the
+# `ocr` marker + RUN_OCR_EVALS=1 (see conftest.py). A normal `pytest` skips it.
+#
+# Record schema
+#   id            : stable, unique slug. Also the FOLDER NAME under ocr_documents/
+#                   where the document lives (used as the pytest test id too).
+#   description   : one line on what this document checks
+#   file          : OPTIONAL — pin a subset of the folder's documents (a single
+#                   name, or a list of names). Omit to use ALL files in the folder
+#                   (the multi-image case).
+#   content_type  : OPTIONAL MIME type. Omit to let the dispatcher infer from the
+#                   file extension (.png/.jpg → Textract, .pdf → pypdf, .xlsx →
+#                   openpyxl, .docx → python-docx).
+#   expect        : substrings that MUST appear in the extracted text. Matching is
+#                   case-insensitive and whitespace-collapsed ("6E  6063" == "6E 6063").
+#   expect_not    : OPTIONAL substrings that must NOT appear.
+#   xfail         : OPTIONAL string reason. Marks the case expected-to-fail
+#                   (strict=False) for a known OCR limitation — the case still
+#                   runs and stays visible. Remove when fixed.
+#
+# Add a case: create folder ocr_documents/<id>/, drop the document in, and append
+# a record here with that <id>. No code change required.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Active cases ─────────────────────────────────────────────────────────────
+
+- id: blr-hyd-roundtrip
+  description: >
+    Round-trip options screenshot (BLR→HYD 27-Jun, HYD→BLR 29-Jun, Air India
+    Express). Two route tables in one image — checks both legs' route, date,
+    airline and flight number survive table OCR.
+  # Document folder: ocr_documents/blr-hyd-roundtrip/  (drop the image there)
+  expect:
+    - "BLR"
+    - "HYD"
+    - "Bengaluru"
+    - "Hyderabad"
+    - "Air India Express"
+    - "1250"            # outbound flight no
+    - "2019"            # return flight no
+    - "27/06/2026"
+    - "29/06/2026"
+    - "Economy"
+    - "SSIT CORP"
+  # Tune these against the first `RUN_OCR_EVALS=1` run — exact spacing/casing of
+  # OCR output (e.g. "INR 4705.0", times) may need adjusting once seen.
+
+- id: distributor-manifest
+  description: >
+    Multi-passenger booking manifest (dense per-passenger table: state, name,
+    contact, email, route, date, flight). Checks dense-table OCR keeps names,
+    routes, date and flight numbers aligned across rows.
+  # Document folder: ocr_documents/distributor-manifest/  (drop the image there)
+  expect:
+    - "ANIL KUMAR"
+    - "Anuj Arun Zoting"
+    - "JHARKHAND"
+    - "Maharashtra"
+    - "Ranchi to Hyderabad"
+    - "Shirdi to Hyderabad"
+    - "15/04/2026"
+    - "INDIGO"
+    - "398"                      # 6E 398
+    - "6063"                     # 6E 6063
+    - "9393875236"
+    - "anilkumarsahu@ggg.com"
+  # The "Flight Details" times are cut off in the source image ("(11:40-…"), so
+  # they're not asserted. Tune after the first RUN_OCR_EVALS=1 run.
+
+- id: cjb-hyd-oneway
+  description: >
+    Google-Flights-style dark-mode UI screenshot (non-tabular layout, light text
+    on dark background) — one-way Coimbatore→Hyderabad. Tests line-level OCR on an
+    inverted, non-grid layout rather than a bordered table.
+  # Document folder: ocr_documents/cjb-hyd-oneway/  (drop the image there)
+  expect:
+    - "Coimbatore"
+    - "Hyderabad"
+    - "Economy"
+    - "1 passenger"
+    - "IndiGo"
+    - "CJB"
+    - "HYD"
+    - "Nonstop"
+    - "1 hr 30 min"
+    - "Jun 19"
+    - "12:05"
+    - "5,000"
+  # The ₹ symbol and the "→" arrow aren't asserted (symbol OCR is unreliable);
+  # tune after the first RUN_OCR_EVALS=1 run.
+
+- id: chennai-hyderabad-booking
+  description: >
+    Mobile booking-confirmation screenshot — multi-segment itinerary with PNRs,
+    two airlines (IndiGo MAA, SpiceJet HYD), traveller name, fare + baggage. Tall
+    stitched screenshot, right edge cropped. Tests OCR on a rich app-style ticket.
+  # Document folder: ocr_documents/chennai-hyderabad-booking/  (drop the image there)
+  # NOTE: this document carries real PII (passenger name + live PNRs) — keep the
+  # image out of git (see ocr_documents/.gitignore).
+  expect:
+    - "IndiGo"
+    - "6158"                     # 6E-6158
+    - "TE26WK"                   # PNR (segment 1)
+    - "Chennai"
+    - "MAA"
+    - "16:30"
+    - "27 Feb"
+    - "KEERTHIVASAN VENKATRAMAN"
+    - "15 Kgs"
+    - "Hyderabad"
+    - "HYD"
+    - "448"                      # SG-448
+    - "TKUPPE"                   # PNR (segment 2)
+    - "23:05"
+    - "28 Feb"
+  # Right edge is cropped in the source (e.g. "16:30 hrs" → "hrs" cut, destination
+  # terminal lines), so those aren't asserted. Tune after the first run.
+
+- id: hyd-del-fare-select
+  description: >
+    Mobile fare-selection screen (dark mode) — one-way HYD→DEL, 2 travellers,
+    Air India AI2541, with two fare tiers (ECO VALUE / Assured) and prices. Tests
+    OCR on a busy dark UI with multiple price/fare blocks.
+  # Document folder: ocr_documents/hyd-del-fare-select/  (drop the image there)
+  expect:
+    - "Hyderabad"
+    - "New Delhi"
+    - "21 Jun"
+    - "Economy"
+    - "Air India"
+    - "AI2541"
+    - "HYD"
+    - "DEL"
+    - "15:25"
+    - "18:00"
+    - "2h 35m"
+    - "Non-stop"
+    - "11,991"
+    - "13,230"
+    - "15 kg"
+    - "7 kg"
+  # The ₹ symbol, the aeroplane glyph in the title, and the "+1" chips aren't
+  # asserted. Tune after the first RUN_OCR_EVALS=1 run.
+
+- id: maa-hyd-confirm
+  description: >
+    LOW-QUALITY light-mode booking-review screen — one-way Chennai→Hyderabad,
+    IndiGo 6E-193, with traveller, seat and total fare. Tests OCR robustness on a
+    lower-resolution image.
+  # Document folder: ocr_documents/maa-hyd-confirm/  (drop the image there)
+  # NOTE: carries a passenger name (PII) — image is gitignored, stays local.
+  expect:
+    - "Chennai"
+    - "Hyderabad"
+    - "25 Jun"
+    - "Economy"
+    - "IndiGo"
+    - "193"
+    - "MAA"
+    - "HYD"
+    - "20:00"
+    - "21:25"
+    - "1h 25m"
+    - "Suresh"
+    - "23D"
+    - "5277"
+  # Tuned against the actual (low-res) Textract output — see the run.
+
+# Example for the next case (commented — uncomment and add the matching file):
+#
+# - id: hyd-del-pgh-connecting
+#   description: Connecting itinerary screenshot — route, date, airline, flight numbers
+#   expect:
+#     - "HYD"
+#     - "PGH"
+#     - "29-Jun-2026"
+#     - "IndiGo"
+#     - "6281"
+#     - "7425"

@@ -1,0 +1,58 @@
+services:
+  automation-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: automation-service
+    # Run an init (tini) as PID 1 so SIGTERM from `docker stop` is forwarded to
+    # node (enabling the graceful batch drain) and zombie Chrome subprocesses
+    # are reaped.
+    init: true
+    env_file:
+      - .env
+    environment:
+      # NOTE: LOG_LEVEL is intentionally NOT set here. A key in `environment:`
+      # always overrides `env_file:`, so hardcoding it would silently ignore the
+      # LOG_LEVEL in .env. Leaving it out lets .env / ENVIRONMENT be the source of
+      # truth: ENVIRONMENT=local → debug (all logs); development/uat → warn (only
+      # ~10-15 TraceLogger milestones + warnings/errors). Set LOG_LEVEL in .env
+      # for a one-off override. pino gates info/debug at the source, so verbose
+      # levels cost nothing until they actually fire.
+      - SQS_ENDPOINT_URL=http://ministack:4566
+      - SQS_HIGH_PRIORITY_QUEUE_URL=http://ministack:4566/000000000000/uniglobe-dev-inbox-queue
+      - SQS_LOW_PRIORITY_QUEUE_URL=http://ministack:4566/000000000000/uniglobe-dev-ticket-event-queue
+      - SQS_CHECKIN_HIGH_PRIORITY_QUEUE_URL=http://ministack:4566/000000000000/uniglobe-dev-checkin-high-priority
+      - SQS_CHECKIN_LOW_PRIORITY_QUEUE_URL=http://ministack:4566/000000000000/uniglobe-dev-checkin-low-priority
+      - CHROME_PATH=/usr/bin/google-chrome-stable
+      - DB_HOST=uniglobe-postgres
+      - DATABASE_URL=postgresql://postgres:postgres@uniglobe-postgres:5432/uniglobe
+      # ── BATCH PROCESSING (worker-thread pool) ──────────────────────────
+      # ON by default → the check-in consumer runs WORKER_POOL_SIZE bookings
+      # concurrently, each in its own worker thread + Chrome (default pool 3).
+      # Set BATCH_WORKERS_ENABLED=false to force sequential (one at a time).
+      # Budget ~0.5–0.7 GB RAM per concurrent Chrome, so size the container
+      # accordingly before raising WORKER_POOL_SIZE.
+      # - BATCH_WORKERS_ENABLED=false   # uncomment to disable worker threads
+      # - WORKER_POOL_SIZE=3
+      # On shutdown (SIGTERM), the pool drains in-flight bookings for up to
+      # this long before forcing termination. MUST be < stop_grace_period
+      # below, or Docker SIGKILLs the container mid-drain. Default 120000ms.
+      # - SHUTDOWN_DRAIN_TIMEOUT_MS=120000
+      # ── CUSTOMER / REQUESTOR EMAIL ──────────────────────────────────────
+      # SES_NONPROD_RECIPIENTS and ZOHO_REPLY_FROM_EMAIL_ADDRESS are read from
+      # env_file (.env) — not pinned here so .env stays the source of truth.
+      # In prod the passenger gets their pass + the requestor is replied to on
+      # their Zoho ticket thread; in non-prod both redirect to SES_NONPROD_RECIPIENTS.
+      # Prod behavior is driven by ENVIRONMENT=production (set in .env).
+    # Allow the bounded drain (SHUTDOWN_DRAIN_TIMEOUT_MS) to complete before
+    # Docker escalates SIGTERM → SIGKILL. Keep this comfortably above the drain
+    # timeout. Docker's default is only 10s, which would cut the drain short.
+    stop_grace_period: 150s
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./src:/app/src
+      - ./scripts:/app/scripts
+    networks:
+      - uniglobe-network
+    restart: unless-stopped

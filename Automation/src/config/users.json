@@ -1,0 +1,52 @@
+{
+  "users": [
+    {
+      "id": "susheel-kumar-kamisetty",
+      "name": "Mr. SUSHEEL KUMAR KAMISETTY",
+      "bookingId": "b0000000-0000-0000-0000-000000000106",
+      "bookings": [
+        {
+          "airline": "indigo",
+          "pnr": "YIZMKE",
+          "zohoTicketId": "",
+          "lastName": "KAMISETTY",
+          "seatPreference": "W",
+          "isOnwardJourney": true,
+          "is_onward_journey": true,
+          "requestor": {
+            "name": "Mr. SUSHEEL KUMAR KAMISETTY",
+            "email": "susheel.k@kpc.co",
+            "phone": "9849595104"
+          },
+          "passengers": [
+            {
+              "firstName": "SUSHEEL KUMAR",
+              "lastName": "KAMISETTY",
+              "fullName": "Mr. SUSHEEL KUMAR KAMISETTY",
+              "full_name": "Mr. SUSHEEL KUMAR KAMISETTY",
+              "email": "susheel.k@kpc.co",
+              "phone": "9849595104"
+            },
+            {
+              "firstName": "SIVARAO",
+              "lastName": "GARAGA",
+              "fullName": "Mr. SIVARAO GARAGA",
+              "full_name": "Mr. SIVARAO GARAGA",
+              "email": "ps.md@kpcprojects.com",
+              "phone": "9849666288"
+            },
+            {
+              "firstName": "Saikiran",
+              "lastName": "Venna",
+              "fullName": "Mr. Saikiran Venna",
+              "full_name": "Mr. Saikiran Venna",
+              "email": "ps.md@kpc.co",
+              "phone": "9849666288"
+            }
+          ],
+          "priority": "HIGH"
+        }
+      ]
+    }
+  ]
+}

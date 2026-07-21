@@ -1,0 +1,10 @@
+# OCR sample documents may contain real customer PII (passenger names, PNRs,
+# contact details). Keep the documents LOCAL — do not commit them. The folder
+# structure (.gitkeep), this file, and the README are tracked so the case layout
+# stays in git; the harness skips any case whose document is absent, so a fresh
+# clone / CI simply skips these cases.
+*
+!*/
+!.gitignore
+!README.md
+!**/.gitkeep

@@ -1,0 +1,14 @@
+.vscode
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.claude
+# Logs and temporary files
+*.log
+logs/
+Automation/logs/
+.commandcode/
+CLAUDE.md
+.pytest_cache/

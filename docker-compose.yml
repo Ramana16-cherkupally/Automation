@@ -1,0 +1,91 @@
+include:
+  - path: ./Orchestrator service/docker-compose.yml
+  - path: ./Ingestion service/docker-compose.yml
+  - path: ./Ticket resolver service/docker-compose.yml
+  - path: ./Automation/docker-compose.yml
+
+services:
+  # Local AWS emulator. Services reach it via host.docker.internal:4566
+  # (port published below) because the three service composes each run on
+  # their own docker network.
+  #
+  # Provisioning lives in ./ministack/ready.d/*.sh — ministack runs every
+  # script there on startup, so resources (S3 bucket, SQS queues, DDB
+  # table + TTL, SES identities) are re-created on every `docker compose up`.
+  # No volumes are mounted: state is intentionally ephemeral and deterministic.
+  # Normalizes ready.d scripts into a volume with LF line endings before
+  # ministack scans them. Belt-and-suspenders against CRLF sneaking in via a
+  # stray editor save or misconfigured git checkout on a coworker's machine.
+  ministack-init:
+    image: alpine:3
+    volumes:
+      - ./ministack/ready.d:/src:ro
+      - ministack-ready:/dst
+    command: >
+      sh -c "cp -r /src/. /dst/ &&
+             find /dst -type f -name '*.sh' -exec sed -i 's/\r$//' {} +"
+    networks:
+      - uniglobe-network
+
+  ministack:
+    image: ministackorg/ministack
+    container_name: ministack
+    depends_on:
+      ministack-init:
+        condition: service_completed_successfully
+    ports:
+      - "4566:4566"
+    volumes:
+      - ministack-ready:/docker-entrypoint-initaws.d/ready.d:ro
+    healthcheck:
+      # Only report healthy after gateway is up AND ready_scripts have finished
+      # provisioning resources, so dependent services don't race a cold start.
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request,json,sys; r=urllib.request.urlopen('http://localhost:4566/_ministack/health',timeout=2); sys.exit(1 if r.status!=200 else (0 if json.load(r).get('ready_scripts',{}).get('status')=='completed' else 1))"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - uniglobe-network
+
+  # Make the three included services wait for ministack to be healthy before
+  # starting their pollers/uvicorn. These blocks merge with the service
+  # definitions in the included compose files (compose v2 deep-merge).
+  orchestrator-service:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ministack:
+        condition: service_healthy
+    networks:
+      - uniglobe-network
+  ingestion-service:
+    depends_on:
+      ministack:
+        condition: service_healthy
+    networks:
+      - uniglobe-network
+  ticket-resolver-service:
+    depends_on:
+      ministack:
+        condition: service_healthy
+    networks:
+      - uniglobe-network
+  automation-service:
+    depends_on:
+      ministack:
+        condition: service_healthy
+    networks:
+      - uniglobe-network
+
+networks:
+  uniglobe-network:
+    name: uniglobe-network
+
+volumes:
+  ministack-ready:

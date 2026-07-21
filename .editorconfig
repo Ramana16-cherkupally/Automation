@@ -1,0 +1,10 @@
+root = true
+
+[*.sh]
+end_of_line = lf
+
+[Dockerfile*]
+end_of_line = lf
+
+[*.{yml,yaml}]
+end_of_line = lf

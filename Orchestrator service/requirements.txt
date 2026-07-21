@@ -1,0 +1,16 @@
+pydantic==2.5.0
+pydantic-settings==2.0.3
+python-dotenv==1.0.0
+sqlalchemy[asyncio]==2.0.25
+asyncpg==0.29.0
+alembic==1.13.1
+aioboto3==13.4.0
+boto3==1.36.1  # Pinned explicitly for the temporary DB_IAM_AUTH path; remove with iam_auth.py.
+httpx==0.27.0
+watchfiles==0.24.0
+airportsdata==20241001
+airports-py==3.1.0  # Secondary source: fills served-airport gaps airportsdata lacks (e.g. Shirdi/Jalgaon). See app/services/airports/resolver.py
+email-reply-parser==0.5.12
+pypdf==5.1.0
+openpyxl==3.1.5
+python-docx==1.1.2

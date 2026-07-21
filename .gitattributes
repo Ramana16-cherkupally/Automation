@@ -1,0 +1,7 @@
+# Force LF for shell scripts and other files executed inside Linux containers,
+# regardless of the developer's OS (Windows checkouts otherwise get CRLF and
+# `sh` chokes with "illegal option" / "not found" on blank lines).
+*.sh           text eol=lf
+Dockerfile*    text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf

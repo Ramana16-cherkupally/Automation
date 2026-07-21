@@ -1,0 +1,9 @@
+import os
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+AWS_REGION = os.getenv("AWS_REGION")
+AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL")
+
+SQS_LOW_PRIORITY_QUEUE_URL = os.getenv("SQS_LOW_PRIORITY_QUEUE_URL")
+

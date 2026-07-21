@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  ticket-resolver-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+    container_name: uniglobe-ticket-resolver-service
+    env_file:
+      - .env.dev
+      - path: .env.local
+        required: false
+    environment:
+      - ENVIRONMENT=local
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - .:/app
+    command: bash -c "WATCHFILES_FORCE_POLLING=true watchfiles --filter python 'python -m app.poller' app"
+    restart: unless-stopped
+    networks:
+      - uniglobe-network
+
+networks:
+  uniglobe-network:
+    name: uniglobe-network

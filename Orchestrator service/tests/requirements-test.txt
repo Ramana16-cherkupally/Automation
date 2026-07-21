@@ -1,0 +1,8 @@
+# Test-only dependencies — NOT installed into the Fargate prod image.
+#   pip install -r tests/requirements-test.txt
+pytest==8.3.4
+pytest-asyncio==0.25.2
+PyYAML==6.0.2
+# Generates a text-layer PDF fixture in test_attachment_extractor.py. Test-only —
+# the app reads PDFs with pypdf (a prod dep), it never writes them.
+reportlab==4.4.10
